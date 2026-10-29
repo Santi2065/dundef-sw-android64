@@ -164,16 +164,27 @@ def patch_apk_sources(src):
     patch(ddapp, r"(\.method public JavaCallback_initEGL\(.*?)const v6, 0xf4240",
           lambda m: m.group(1) + "const v6, 0x7fffffff", flags=re.S)
 
-    # render at full resolution (the engine asks for ~50% to spare 2012 GPUs), hide the nav bar and
-    # ask for the panel's 144 Hz mode (ignored where unsupported; the loader lifts the 60 fps cap)
+    # resolution and frame rate (port/java/.../Graphics.java): render at the scale picked in the
+    # Graphics dialog (default 100%; the engine asks for ~50% to spare 2012 GPUs), ask for the
+    # matching display mode (default the panel's fastest; the loader lifts the 60 fps cap), cap the
+    # frame rate with the swap interval, and hide the nav bar. The dialog opens from a "Graphics"
+    # button added to the game's Back-button prompt.
     insert_after(ddapp, r"\.method public JavaCallback_SetFixedSizeScale\(F\)V\n    \.locals 2\n\n    \.prologue\n",
-                 "    const/high16 p1, 0x3f800000\n")
+                 "    invoke-static {p0}, Lcom/trendy/ddapp/Graphics;->scale(Landroid/app/Activity;)F\n"
+                 "    move-result p1\n")
+    insert_after(ddapp, r"\.method public JavaCallback_swapBuffers\(\)Z\n    \.locals 4\n\n    \.prologue\n",
+                 "    invoke-static {p0}, Lcom/trendy/ddapp/Graphics;->beforeSwap(Landroid/app/Activity;)V\n")
+    patch(smali / "ddapp$17.smali", r"\n    invoke-virtual \{v0\}, Landroid/app/AlertDialog\$Builder;->show\(\)",
+          lambda m: "\n    iget-object v1, p0, Lcom/trendy/ddapp/ddapp$17;->val$activity:Lcom/trendy/ddapp/ddapp;\n"
+                    "    invoke-static {v0, v1}, Lcom/trendy/ddapp/Graphics;->addButton(Landroid/app/AlertDialog$Builder;Landroid/app/Activity;)V\n"
+                    + m.group(0))
     insert_after(ddapp, r"\.method public onWindowFocusChanged\(Z\)V\n    \.locals 4\n\n    \.prologue\n",
                  "    invoke-virtual {p0}, Lcom/trendy/ddapp/ddapp;->getWindow()Landroid/view/Window;\n"
                  "    move-result-object v0\n"
                  "    invoke-virtual {v0}, Landroid/view/Window;->getAttributes()Landroid/view/WindowManager$LayoutParams;\n"
                  "    move-result-object v1\n"
-                 "    const/high16 v2, 0x43100000\n"
+                 "    invoke-static {p0}, Lcom/trendy/ddapp/Graphics;->refreshRate(Landroid/app/Activity;)F\n"
+                 "    move-result v2\n"
                  "    iput v2, v1, Landroid/view/WindowManager$LayoutParams;->preferredRefreshRate:F\n"
                  "    invoke-virtual {v0, v1}, Landroid/view/Window;->setAttributes(Landroid/view/WindowManager$LayoutParams;)V\n"
                  "    invoke-virtual {v0}, Landroid/view/Window;->getDecorView()Landroid/view/View;\n"
@@ -242,7 +253,7 @@ def patch_apk_sources(src):
 .end method
 """)
 
-    # whole files: text input fix, tablet aspect fix, gamepad support, adaptive launcher icon
+    # whole files: text input fix, tablet aspect fix, gamepad support, graphics settings, adaptive launcher icon
     for f in (ROOT / "patches").rglob("*"):
         if f.is_file():
             dest = src / f.relative_to(ROOT / "patches")

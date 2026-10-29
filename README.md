@@ -56,7 +56,7 @@ It works on Windows, macOS and Linux and needs only Java and Python.
 | The mirror answers with chunked transfers and the 2012 downloader treats "unknown length" as an error | Responses are buffered (`BufferedHttpEntity`, pieces are ≤ 5 MB) |
 | Old Market in-app billing throws on modern Android | The exception is caught |
 | Modern GPUs (e.g. Adreno 7xx/8xx) expose no RGB565 EGL configs, so the game reported "OpenGL initialization failed" | The closest EGL config is always accepted |
-| Rendered at ~50% resolution with a 60 fps engine cap | Full resolution, cap raised to 145 fps, 144 Hz display mode requested, immersive full screen |
+| Rendered at ~50% resolution with a 60 fps engine cap | Full resolution and the display's fastest refresh rate by default (engine cap raised to 145 fps), both adjustable for slower phones ([Graphics settings](#graphics-settings)); immersive full screen |
 | Phones drop Wi-Fi broadcast packets, so LAN games are hard to find | The app holds a `MulticastLock` |
 | On touch keyboards, Enter typed a newline into hero/game names, and closing the keyboard discarded the text | Single-line field with a "Done" key; Done or closing the keyboard keeps the name |
 | The 48 px legacy icon shows up small on a white plate | Adaptive icon built from the game's own 170 px artwork |
@@ -141,9 +141,9 @@ against a pinned SHA-256.
 |---|---|
 | `build.py` | Cross-platform build: downloads the tools, patches the APK, signs it |
 | `port/src/` | The loader: `memory.cpp` (arena, ELF loader), `cpu.cpp` (JIT, guest threads, pthreads), `libc.cpp` and `gl.cpp` (imports, soft-float), `jni.cpp` (JNI bridge, HUD patch), `gamepad.cpp` (controllers) |
-| `port/java/` | Java source of the controller patch, compiled to smali in `patches/` |
+| `port/java/` | Java source of the controller and graphics-settings patches, compiled to smali in `patches/` |
 | `port/third_party/` | dynarmic (git submodule) and dlmalloc |
-| `patches/` | Whole-file additions: text input fix, tablet aspect fix, controller input, adaptive icon |
+| `patches/` | Whole-file additions: text input fix, tablet aspect fix, controller input, graphics settings, adaptive icon |
 | `docs/media/`, `docs/figures/` | Screenshots, and the script that draws the diagrams above |
 
 ## Getting started
@@ -251,6 +251,17 @@ touch only switches the HUD. The buttons follow the game's original layout:
 
 PlayStation-style controllers use the same positions (Cross = A, Circle = B…). The original
 layout leaves RT, LB and L3 unused.
+
+### Graphics settings
+
+By default the game renders at full resolution and at the display's fastest refresh rate. On a
+slower phone, or to save battery, press **Back** in the game and tap **Graphics**:
+
+- **Resolution**: 100%, 75% or 50% of the screen (50% is about what the 2012 release used).
+  Applies the next time the game starts.
+- **Frame rate**: 30 fps or any refresh rate your display supports (60, 90, 120…). Applies at once.
+
+Lower settings mostly help the GPU; 30 fps also halves the CPU work of running the 32-bit engine.
 
 ### Debugging
 
