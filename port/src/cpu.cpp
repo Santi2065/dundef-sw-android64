@@ -47,12 +47,18 @@ void init_thunks() {
     mem::wr32(ret_stub + 4, 0xE12FFF1E);         // bx lr (never reached)
     thunks.reserve(kMaxThunks);
 }
+
+// ids are SVC numbers; a Thumb SVC can only carry 0-255, and 255 marks recompiled entries
+u32 next_id() {
+    if (thunks.size() == kRecompThumbSvc) thunks.push_back({nullptr, "(recompiled entry marker)", false, false});
+    return thunks.size();
+}
 }  // namespace
 
 u32 make_thunk(Handler h, const char* name, bool reenters) {
     std::lock_guard lk(thunk_lock);
     init_thunks();
-    u32 id = thunks.size();
+    u32 id = next_id();
     if (id >= kMaxThunks) fatal("out of thunks");
     thunks.push_back({h, name ? strdup(name) : "?", reenters, false});
     u32 a = thunk_area + id * 8;
@@ -69,7 +75,7 @@ void hook_guest(u32 addr, Handler h, const char* name) {
     if (addr & 3) fatal("hook %s: not an ARM-mode function (%08x)", name, addr);
     std::lock_guard lk(thunk_lock);
     init_thunks();
-    u32 id = thunks.size();
+    u32 id = next_id();
     if (id >= kMaxThunks) fatal("out of thunks");
     thunks.push_back({h, name, false, true});
     mem::wr32(addr, 0xEF000000 | id);  // svc #id
@@ -90,6 +96,7 @@ struct GuestThread final : Dynarmic::A32::UserCallbacks {
     std::unique_ptr<Dynarmic::A32::Jit> jit;
     u32 svc = kNoSvc;
     u32 stack_top = 0, stack_base = 0, errno_addr = 0, tid = 0;
+    u32 sp_hint = 0;  // see guest_sp_hint()
     int depth = 0;
 
     explicit GuestThread(u32 id) : tid(id) {
@@ -116,7 +123,7 @@ struct GuestThread final : Dynarmic::A32::UserCallbacks {
 
     // only reached when fastmem faulted: check before touching the address
     void check(u32 a) {
-        if (a < 0x10000)
+        if (a < 0x10000 || a >= 0xfff00000)  // null plus or minus a field offset
             fatal("guest null access at %08x: pc=%08x lr=%08x r0=%08x r1=%08x r2=%08x r3=%08x (lib base %08x)", a,
                   jit->Regs()[15], jit->Regs()[14], jit->Regs()[0], jit->Regs()[1], jit->Regs()[2], jit->Regs()[3],
                   g_lib.base);
@@ -135,6 +142,11 @@ struct GuestThread final : Dynarmic::A32::UserCallbacks {
     // Leaf imports (most of them: libc, GL) run right here inside the JIT callback; only calls
     // that can re-enter the guest leave Jit::Run first, since Run is not reentrant.
     void CallSVC(u32 swi) override {
+        if (swi == kRecompThumbSvc || swi == kRecompArmSvc) {  // translated code runs outside Run
+            svc = swi;
+            jit->HaltExecution();
+            return;
+        }
         if (swi < thunks.size() && thunks[swi].h && !thunks[swi].reenters) {
             dispatch(swi);
             return;
@@ -164,12 +176,30 @@ struct GuestThread final : Dynarmic::A32::UserCallbacks {
     void AddTicks(u64) override {}
     u64 GetTicksRemaining() override { return 0; }
 
+    // the JIT reached a translated function's entry: run it natively and return to LR
+    void enter_recompiled(bool thumb) {
+        auto& r = jit->Regs();
+        u32 entry = thumb ? (r[15] - 2) | 1 : r[15] - 4;
+        RecompFn f = recomp_lookup(entry);
+        if (!f) fatal("no translation at %08x (pc %08x)", entry, r[15]);
+        u64 v = f(r[0], r[1], r[2], r[3], r[13], r[14]);
+        r[0] = static_cast<u32>(v);
+        r[1] = static_cast<u32>(v >> 32);
+        u32 lr = r[14];
+        r[15] = lr & ~1u;
+        jit->SetCpsr((jit->Cpsr() & ~0x20u) | ((lr & 1) << 5));
+    }
+
     void run() {
         for (;;) {
             svc = kNoSvc;
             jit->Run();
             if (svc == kRetSvc) return;
             if (svc == kNoSvc) fatal("jit stopped without svc, pc=%08x", jit->Regs()[15]);
+            if (svc == kRecompThumbSvc || svc == kRecompArmSvc) {
+                enter_recompiled(svc == kRecompThumbSvc);
+                continue;
+            }
             dispatch(svc);
         }
     }
@@ -204,8 +234,11 @@ u32 guest_errno_addr() { return cur().errno_addr; }
 void invalidate_guest_code(u32 addr, u32 len) { cur().jit->InvalidateCacheRange(addr, len); }
 u32 guest_thread_id() { return cur().tid; }
 
-u64 call_guest(u32 fn, const u32* args, size_t nargs) {
-    GuestThread& t = cur();
+u32& guest_sp_hint() { return cur().sp_hint; }
+
+namespace {
+// Runs fn in the JIT with r0-r3 and sp as given, saving the state of a JIT run it interrupts.
+u64 run_jit(GuestThread& t, u32 fn, const u32* r0_3, u32 sp) {
     auto& jit = *t.jit;
     std::array<u32, 16> regs{};
     std::array<u32, 64> ext{};
@@ -217,13 +250,7 @@ u64 call_guest(u32 fn, const u32* args, size_t nargs) {
         cpsr = jit.Cpsr();
         fpscr = jit.Fpscr();
     }
-    u32 sp = nested ? (regs[13] - 256) & ~7u : t.stack_top;
-    u32 nstack = nargs > 4 ? nargs - 4 : 0;
-    sp = (sp - nstack * 4) & ~7u;
-    for (u32 i = 0; i < nargs; i++) {
-        if (i < 4) jit.Regs()[i] = args[i];
-        else mem::wr32(sp + 4 * (i - 4), args[i]);
-    }
+    for (int i = 0; i < 4; i++) jit.Regs()[i] = r0_3[i];
     jit.Regs()[13] = sp;
     jit.Regs()[14] = ret_stub;
     jit.Regs()[15] = fn & ~1u;
@@ -241,6 +268,41 @@ u64 call_guest(u32 fn, const u32* args, size_t nargs) {
         jit.SetFpscr(fpscr);
     }
     return r;
+}
+}  // namespace
+
+u64 call_guest(u32 fn, const u32* args, size_t nargs) {
+    GuestThread& t = cur();
+    // below whatever guest frames are live: the JIT's, or translated code that called out
+    u32 sp = t.depth > 0 ? t.jit->Regs()[13] : t.stack_top;
+    if (t.sp_hint && t.sp_hint < sp) sp = t.sp_hint;
+    if (sp != t.stack_top) sp = (sp - 256) & ~7u;
+    u32 nstack = nargs > 4 ? nargs - 4 : 0;
+    sp = (sp - nstack * 4) & ~7u;
+    u32 r[4] = {};
+    for (u32 i = 0; i < nargs; i++) {
+        if (i < 4) r[i] = args[i];
+        else mem::wr32(sp + 4 * (i - 4), args[i]);
+    }
+    if (RecompFn f = recomp_lookup(fn)) return f(r[0], r[1], r[2], r[3], sp, ret_stub);
+    return run_jit(t, fn, r, sp);
+}
+
+u64 call_guest_exact(u32 fn, u32 r0, u32 r1, u32 r2, u32 r3, u32 sp) {
+    u32 r[4] = {r0, r1, r2, r3};
+    return run_jit(cur(), fn, r, sp);
+}
+
+bool call_thunk_direct(u32 addr, std::array<u32, 16>& regs) {
+    if (addr < thunk_area || addr >= thunk_area + kMaxThunks * 8 || (addr - thunk_area) % 8) return false;
+    u32 id = (addr - thunk_area) / 8;
+    if (id >= thunks.size() || !thunks[id].h) fatal("guest called unimplemented %s", id < thunks.size() ? thunks[id].name : "?");
+    g_svc_count.fetch_add(1, std::memory_order_relaxed);
+    if (g_profile) g_svc_hist[id].fetch_add(1, std::memory_order_relaxed);
+    Ctx c{regs};
+    thunks[id].h(c);
+    mem::wr32(cur().errno_addr, errno);
+    return true;
 }
 
 // ---------------------------------------------------------------- pthread for the guest
@@ -362,7 +424,7 @@ void init_pthread() {
         auto* si = new StartInfo{c.arg(2), c.arg(3), tid};
         pthread_attr_t attr;
         pthread_attr_init(&attr);
-        pthread_attr_setstacksize(&attr, 1u << 20);  // host side only runs the JIT + thunks
+        pthread_attr_setstacksize(&attr, 8u << 20);  // recompiled guest code runs on this stack
         std::lock_guard lk(threads_lock);
         int r = pthread_create(&threads[tid].host, &attr, thread_main, si);
         pthread_attr_destroy(&attr);

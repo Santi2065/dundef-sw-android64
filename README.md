@@ -205,6 +205,10 @@ python build.py path/to/com.trendy-7.6.apk --from-source
 ```
 
 Set `NDK=/path/to/ndk` or `ANDROID_HOME` if the NDK is not in the default SDK location.
+
+**Experimental:** `--recompile` also translates the game's ARM code to native code (static
+recompilation, built on your machine from your APK; `--jobs N` limits the compile's CPU use).
+The game then needs about half the CPU. See [port/recomp/README.md](port/recomp/README.md).
 </details>
 
 ### 4. Install on your device

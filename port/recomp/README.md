@@ -1,0 +1,39 @@
+# Static recompiler
+
+`recomp.py` translates the game's 32-bit ARM library (ARMv5TE, Thumb-1, built by GCC 4.x) to
+C++, which `build.py --recompile` compiles into the loader. The engine is the original one; it
+just runs as native arm64/x86_64 code instead of through the JIT. The output is generated on
+your machine from your own APK and is never distributed.
+
+```bash
+python3 build.py path/to/com.trendy-7.6.apk --recompile   # needs the Android NDK, cmake, ninja
+```
+
+## How a function is translated
+
+- One C++ function per guest function: `u64 F_<addr>(r0, r1, r2, r3, sp, lr)` returning r1:r0.
+  That is everything that crosses an AAPCS call in this library (GCC 4.x has no interprocedural
+  register allocation): other registers are callee-saved, so they are plain locals.
+- Registers are C locals and the flags four 0/1 locals; clang removes the flag work nobody reads.
+  Memory is the identity-mapped guest arena, the stack is the guest stack.
+- Code is found by recursive descent from each symbol. GCC's far jumps (`bl` inside the function)
+  become gotos; data after calls that never return becomes a breakpoint.
+- Switch tables (GCC's Thumb-1 PIC form, `target = table + table[i]` with the table addressed off
+  the GOT base, often spilled to the stack) are found by a small dataflow analysis and become a C
+  `switch`. A switch-shaped jump it cannot resolve leaves the whole function to the JIT.
+- Calls: direct `bl` goes through `rc::T[i]`; calls through the GOT and function pointers use
+  `rc::call_addr`, which finds the translation or falls back to the JIT or an import's handler.
+- The libgcc soft-float and division helpers are replaced at each call site by the native
+  operation, with libgcc's results (saturating conversions, NaN to 0, division by zero to 0).
+
+## At run time (`port/src/recomp.cpp`)
+
+Each translation carries a checksum of the bytes it was made from. After the loader has applied
+its own patches (soft-float hooks, HUD alignment, gamepad gate) it enables every translation whose
+bytes still match and marks the function's entry with `svc #255`, so the JIT jumps into native
+code whenever it reaches one. Everything else keeps running in the JIT.
+
+- `adb shell setprop debug.ddport.recomp 0` turns translations off (same APK, JIT only).
+- `debug.ddport.recomp N` enables only the first N functions: bisecting a broken translation.
+- A jump into a function's own body that the translator did not resolve stops the game with a
+  message naming the function, instead of carrying on wrongly.

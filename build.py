@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import urllib.request
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -275,7 +276,19 @@ def ndk_dir():
     die("Android NDK r28 not found (set NDK=/path/to/ndk or ANDROID_HOME)")
 
 
-def build_loader(abi):
+def recompile(apk):
+    """Translates the game's ARM code to C++ (port/recomp/recomp.py) into a local folder."""
+    out = ROOT / "port" / "build-recomp"
+    lib = out / "libDunDef-Android.so"
+    out.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(apk) as z:
+        lib.write_bytes(z.read("lib/armeabi/libDunDef-Android.so"))
+    print("translating the game's code to C++ (about 2 minutes)...")
+    run(sys.executable, ROOT / "port" / "recomp" / "recomp.py", lib, out / "src")
+    return out / "src"
+
+
+def build_loader(abi, recomp_dir=None, jobs=0):
     """Builds port/ for one ABI and returns the stripped library."""
     for tool in ("git", "cmake", "ninja"):
         if not shutil.which(tool):
@@ -294,13 +307,13 @@ def build_loader(abi):
                 t.extractall(boost.parent, members, filter="data")
             else:
                 t.extractall(boost.parent, members)
-    build = ROOT / "port" / f"build-{abi}"
+    build = ROOT / "port" / (f"build-{abi}-recomp" if recomp_dir else f"build-{abi}")
     if not (build / "build.ninja").exists():
         run("cmake", "-S", ROOT / "port", "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
             f"-DCMAKE_TOOLCHAIN_FILE={ndk / 'build/cmake/android.toolchain.cmake'}",
             f"-DANDROID_ABI={abi}", "-DANDROID_PLATFORM=android-24", "-DANDROID_STL=c++_static",
-            stdout=subprocess.DEVNULL)
-    run("ninja", "--quiet", "-C", build, "DunDef-Android")
+            f"-DDDPORT_RECOMP_DIR={recomp_dir or ''}", stdout=subprocess.DEVNULL)
+    run("ninja", "--quiet", *([f"-j{jobs}"] if jobs else []), "-C", build, "DunDef-Android")
     strip = glob.glob(str(ndk / "toolchains/llvm/prebuilt/*/bin/llvm-strip*"))[0]
     out = build / "libDunDef-Android.stripped.so"
     run(strip, "-o", out, build / "libDunDef-Android.so")
@@ -320,6 +333,10 @@ def main():
     ap.add_argument("apk", type=Path, help="your own copy of com.trendy-7.6.apk")
     ap.add_argument("--abis", default="arm64-v8a", help="comma-separated: arm64-v8a, x86_64")
     ap.add_argument("--from-source", action="store_true", help="build the loader instead of downloading it")
+    ap.add_argument("--recompile", action="store_true",
+                    help="also translate the game's ARM code to native code (implies --from-source; "
+                         "experimental, ~10 minutes)")
+    ap.add_argument("--jobs", type=int, default=0, help="parallel compile jobs (default: all cores)")
     args = ap.parse_args()
 
     if not args.apk.is_file():
@@ -330,7 +347,9 @@ def main():
     apktool = download(APKTOOL[0], TOOLS / "apktool_2.12.1.jar", APKTOOL[1])
     signer = download(SIGNER[0], TOOLS / "uber-apk-signer-1.3.0.jar", SIGNER[1])
     abis = [a.strip() for a in args.abis.split(",") if a.strip()]
-    loaders = {abi: build_loader(abi) if args.from_source else prebuilt_loader(abi) for abi in abis}
+    recomp_dir = recompile(args.apk) if args.recompile else None
+    loaders = {abi: build_loader(abi, recomp_dir, args.jobs) if args.from_source or recomp_dir else prebuilt_loader(abi)
+               for abi in abis}
 
     shutil.rmtree(WORK, ignore_errors=True)
     src = WORK / "src"

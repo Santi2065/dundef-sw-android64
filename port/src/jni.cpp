@@ -156,7 +156,10 @@ void count_frame() {
                        static_cast<unsigned long long>((svc - last_svc) / (now - prev)));
         else frames = 0;
         last_svc = svc;
-        if (g_profile) log_svc_top();
+        if (g_profile) {
+            log_svc_top();
+            log_recomp_top();
+        }
         log_guest_top();
     }
 }
@@ -650,6 +653,7 @@ extern "C" JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void*) {
     if (guest_profiling) guest_profile_init(g_lib);
     run_guest_constructors(g_lib);
     patch_hud_alignment(env());
+    init_recomp(g_lib);  // after every code patch: patched functions stay in the JIT
 
     u32 onload = g_lib.sym("JNI_OnLoad");
     if (!onload) fatal("guest has no JNI_OnLoad");

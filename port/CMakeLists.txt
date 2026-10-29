@@ -21,7 +21,20 @@ add_library(DunDef-Android SHARED
     src/gl.cpp
     src/jni.cpp
     src/gamepad.cpp
+    src/recomp.cpp
     third_party/dlmalloc/dlmalloc.c)
+
+# the game's code translated to C++ by recomp/recomp.py (build.py --recompile); generated on the
+# user's machine from their own APK, never shipped
+set(DDPORT_RECOMP_DIR "" CACHE PATH "folder with recomp.py output")
+if(DDPORT_RECOMP_DIR)
+    file(GLOB recomp_sources CONFIGURE_DEPENDS ${DDPORT_RECOMP_DIR}/recomp_*.cpp)
+    target_sources(DunDef-Android PRIVATE ${recomp_sources})
+    target_include_directories(DunDef-Android PRIVATE ${DDPORT_RECOMP_DIR} src)
+    set_source_files_properties(${recomp_sources} PROPERTIES COMPILE_OPTIONS "-O2;-g0;-fno-strict-aliasing;-w")
+else()
+    target_sources(DunDef-Android PRIVATE src/recomp_none.cpp)
+endif()
 target_compile_options(DunDef-Android PRIVATE -O2 -Wall -Wno-unused-parameter)
 target_include_directories(DunDef-Android PRIVATE ${Boost_INCLUDE_DIR})  # dynarmic IR headers (profiler)
 set_source_files_properties(third_party/dlmalloc/dlmalloc.c PROPERTIES COMPILE_OPTIONS "-w")
