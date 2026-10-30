@@ -844,44 +844,47 @@ def main():
         except KeyError:
             reasons["outside the file"] += 1
 
-    os.makedirs(args.out, exist_ok=True)
-    for old in os.listdir(args.out):  # never compile leftovers of an earlier, larger run
-        if old.startswith("recomp_") and old.endswith(".cpp"):
-            os.remove(os.path.join(args.out, old))
     order = sorted(prog.index, key=prog.index.get)
     header = '#include "recomp_rt.h"\nusing namespace rc;\n'
     done = [e for e in order if e in results]
+    out = {}
     # declarations first: every translation unit can call every function
-    decls = "".join(f"u64 {prog.fn_name(e)}(u32, u32, u32, u32, u32, u32);\n" for e in done)
-    with open(os.path.join(args.out, "recomp_decls.h"), "w") as f:
-        f.write("#pragma once\n" + decls)
+    out["recomp_decls.h"] = "#pragma once\n" + "".join(
+        f"u64 {prog.fn_name(e)}(u32, u32, u32, u32, u32, u32);\n" for e in done)
     files = 0
     for k in range(0, len(done), args.chunk):
-        with open(os.path.join(args.out, f"recomp_{files:04d}.cpp"), "w") as f:
-            f.write(header + '#include "recomp_decls.h"\n')
-            for e in done[k:k + args.chunk]:
-                f.write(results[e][0])
+        out[f"recomp_{files:04d}.cpp"] = header + '#include "recomp_decls.h"\n' + "".join(
+            results[e][0] for e in done[k:k + args.chunk])
         files += 1
-    with open(os.path.join(args.out, "recomp_table.cpp"), "w") as f:
-        f.write(header + '#include "recomp_decls.h"\n')
-        f.write(f"const u32 rc::kCount = {len(order)};\n")
-        f.write("const rc::Entry rc::kEntries[] = {\n")
-        for e in order:
-            flags = int(e in prog.pointer_only)
-            if e in results:
-                f.write(f"  {{0x{e:x}u, 0x{results[e][1]:08x}u, {flags}u, {prog.fn_name(e)}}},\n")
-            else:
-                f.write(f"  {{0x{e:x}u, 0u, {flags}u, nullptr}},\n")
-        f.write("};\n")
-        starts, ranges = [], []
-        for e in order:
-            starts.append(len(ranges))
-            ranges.extend(results[e][2] if e in results else [])
+    t = [header + '#include "recomp_decls.h"\n', f"const u32 rc::kCount = {len(order)};\n",
+         "const rc::Entry rc::kEntries[] = {\n"]
+    for e in order:
+        flags = int(e in prog.pointer_only)
+        if e in results:
+            t.append(f"  {{0x{e:x}u, 0x{results[e][1]:08x}u, {flags}u, {prog.fn_name(e)}}},\n")
+        else:
+            t.append(f"  {{0x{e:x}u, 0u, {flags}u, nullptr}},\n")
+    t.append("};\n")
+    starts, ranges = [], []
+    for e in order:
         starts.append(len(ranges))
-        f.write(f"const u32 rc::kRangeCount = {len(ranges)};\n")
-        f.write("const rc::Range rc::kRanges[] = {" + ",".join(f"{{0x{a:x}u,{n}u}}" for a, n in ranges) + "};\n")
-        f.write("const u32 rc::kEntryRanges[] = {" + ",".join(map(str, starts)) + "};\n")
-        f.write(f"rc::Fn rc::T[{max(1, len(order))} + rc::kExtra];\n")
+        ranges.extend(results[e][2] if e in results else [])
+    starts.append(len(ranges))
+    t.append(f"const u32 rc::kRangeCount = {len(ranges)};\n")
+    t.append("const rc::Range rc::kRanges[] = {" + ",".join(f"{{0x{a:x}u,{n}u}}" for a, n in ranges) + "};\n")
+    t.append("const u32 rc::kEntryRanges[] = {" + ",".join(map(str, starts)) + "};\n")
+    t.append(f"rc::Fn rc::T[{max(1, len(order))} + rc::kExtra];\n")
+    out["recomp_table.cpp"] = "".join(t)
+
+    os.makedirs(args.out, exist_ok=True)
+    for old in os.listdir(args.out):  # never compile leftovers of an earlier, larger run
+        if old.startswith("recomp_") and old.endswith(".cpp") and old not in out:
+            os.remove(os.path.join(args.out, old))
+    for name, text in out.items():  # unchanged files keep their date, so the C++ isn't rebuilt
+        path = os.path.join(args.out, name)
+        if not os.path.exists(path) or open(path).read() != text:
+            with open(path, "w") as f:
+                f.write(text)
     total = len(order)
     print(f"{len(results)}/{total} functions translated into {files} files", file=sys.stderr)
     for k, v in reasons.most_common(12):
