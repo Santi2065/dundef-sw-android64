@@ -9,6 +9,7 @@ import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.util.TreeSet;
@@ -124,9 +125,11 @@ final class Graphics {
         box.addView(rates);
 
         final int top = all[all.length - 1];
+        ScrollView scroll = new ScrollView(a);  // a landscape phone can't fit every refresh rate
+        scroll.addView(box);
         new AlertDialog.Builder(a)
                 .setTitle("Graphics")
-                .setView(box)
+                .setView(scroll)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(android.R.string.ok, new DialogInterface.OnClickListener() {
                     @Override

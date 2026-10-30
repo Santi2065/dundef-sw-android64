@@ -36,7 +36,7 @@
         }
     .end annotation
 
-    .line 131
+    .line 134
     iput-object p1, p0, Lcom/trendy/ddapp/Graphics$2;->val$scales:Landroid/widget/RadioGroup;
 
     iput-object p2, p0, Lcom/trendy/ddapp/Graphics$2;->val$rates:Landroid/widget/RadioGroup;
@@ -55,7 +55,7 @@
 .method public onClick(Landroid/content/DialogInterface;I)V
     .locals 2
 
-    .line 134
+    .line 137
     iget-object p1, p0, Lcom/trendy/ddapp/Graphics$2;->val$scales:Landroid/widget/RadioGroup;
 
     invoke-virtual {p1}, Landroid/widget/RadioGroup;->getCheckedRadioButtonId()I
@@ -68,7 +68,7 @@
 
     move-result p2
 
-    .line 135
+    .line 138
     if-ltz p2, :cond_0
 
     iget v0, p0, Lcom/trendy/ddapp/Graphics$2;->val$top:I
@@ -78,7 +78,7 @@
     :cond_0
     const/4 p2, 0x0
 
-    .line 136
+    .line 139
     :cond_1
     iget-object v0, p0, Lcom/trendy/ddapp/Graphics$2;->val$p:Landroid/content/SharedPreferences;
 
@@ -105,9 +105,9 @@
 
     invoke-interface {p1}, Landroid/content/SharedPreferences$Editor;->apply()V
 
-    .line 137
+    .line 140
     invoke-static {p2}, Lcom/trendy/ddapp/Graphics;->access$102(I)I
 
-    .line 138
+    .line 141
     return-void
 .end method

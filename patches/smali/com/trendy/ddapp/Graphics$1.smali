@@ -30,7 +30,7 @@
         }
     .end annotation
 
-    .line 70
+    .line 71
     iput-object p1, p0, Lcom/trendy/ddapp/Graphics$1;->val$a:Landroid/app/Activity;
 
     invoke-direct {p0}, Ljava/lang/Object;-><init>()V
@@ -43,11 +43,11 @@
 .method public onClick(Landroid/content/DialogInterface;I)V
     .locals 0
 
-    .line 73
+    .line 74
     iget-object p1, p0, Lcom/trendy/ddapp/Graphics$1;->val$a:Landroid/app/Activity;
 
     invoke-static {p1}, Lcom/trendy/ddapp/Graphics;->access$000(Landroid/app/Activity;)V
 
-    .line 74
+    .line 75
     return-void
 .end method
