@@ -141,7 +141,7 @@ std::vector<jvalue> read_jvalues(const Member& m, u32 arr) {
     return v;
 }
 
-// one line every 5 s: frames presented and guest->host calls per second
+// one line every 5 s: frames presented, and guest->host calls per second with debug.ddport.profile
 void count_frame() {
     static std::atomic<u32> frames{0};
     static std::atomic<int64_t> last{0};
@@ -152,9 +152,10 @@ void count_frame() {
     int64_t now = ts.tv_sec, prev = last.load();
     if (now - prev >= 5 && last.compare_exchange_strong(prev, now)) {
         u64 svc = g_svc_count.load();
-        if (prev) LOGI("perf: %.1f fps, %llu host calls/s", frames.exchange(0) / double(now - prev),
-                       static_cast<unsigned long long>((svc - last_svc) / (now - prev)));
-        else frames = 0;
+        if (!prev) frames = 0;
+        else if (g_profile) LOGI("perf: %.1f fps, %llu host calls/s", frames.exchange(0) / double(now - prev),
+                                 static_cast<unsigned long long>((svc - last_svc) / (now - prev)));
+        else LOGI("perf: %.1f fps", frames.exchange(0) / double(now - prev));
         last_svc = svc;
         if (g_profile) {
             log_svc_top();

@@ -157,8 +157,10 @@ struct GuestThread final : Dynarmic::A32::UserCallbacks {
     void dispatch(u32 swi) {
         const Thunk& t = thunks[swi];
         if (!t.h) fatal("guest called unimplemented %s (lr=%08x)", t.name, jit->Regs()[14]);
-        g_svc_count.fetch_add(1, std::memory_order_relaxed);
-        if (g_profile) g_svc_hist[swi].fetch_add(1, std::memory_order_relaxed);
+        if (g_profile) {
+            g_svc_count.fetch_add(1, std::memory_order_relaxed);
+            g_svc_hist[swi].fetch_add(1, std::memory_order_relaxed);
+        }
         Ctx c{jit->Regs()};
         t.h(c);
         if (t.hook) {
@@ -208,7 +210,7 @@ struct GuestThread final : Dynarmic::A32::UserCallbacks {
 std::atomic<u32> next_tid{1};
 }  // namespace
 std::atomic<u64> g_svc_count{0};
-bool g_profile;  // adb shell setprop debug.ddport.profile 1: log the busiest imports/hooks
+bool g_profile;  // adb shell setprop debug.ddport.profile 1: count host calls, log the busiest imports/hooks
 std::atomic<u32> g_svc_hist[kMaxThunks];
 void log_svc_top() {
     std::vector<std::pair<u32, u32>> v;
@@ -293,15 +295,36 @@ u64 call_guest_exact(u32 fn, u32 r0, u32 r1, u32 r2, u32 r3, u32 sp) {
     return run_jit(cur(), fn, r, sp);
 }
 
-bool call_thunk_direct(u32 addr, std::array<u32, 16>& regs) {
-    if (addr < thunk_area || addr >= thunk_area + kMaxThunks * 8 || (addr - thunk_area) % 8) return false;
+// The id is the thunk's offset into the thunk area, so translated code reaches an import's handler
+// without a lookup.
+bool call_import(u32 addr, u32 r0, u32 r1, u32 r2, u32 r3, u32 sp, u32 lr, u64& ret) {
+    if (addr - thunk_area >= kMaxThunks * 8 || addr & 7) return false;
     u32 id = (addr - thunk_area) / 8;
     if (id >= thunks.size() || !thunks[id].h) fatal("guest called unimplemented %s", id < thunks.size() ? thunks[id].name : "?");
-    g_svc_count.fetch_add(1, std::memory_order_relaxed);
-    if (g_profile) g_svc_hist[id].fetch_add(1, std::memory_order_relaxed);
-    Ctx c{regs};
-    thunks[id].h(c);
-    mem::wr32(cur().errno_addr, errno);
+    const Thunk& th = thunks[id];
+    if (g_profile) {
+        g_svc_count.fetch_add(1, std::memory_order_relaxed);
+        g_svc_hist[id].fetch_add(1, std::memory_order_relaxed);
+    }
+    std::array<u32, 16> r{r0, r1, r2, r3};
+    r[13] = sp;
+    r[14] = lr;
+    Ctx c{r};
+    // the guest's errno is only written when a call fails (as libc does), so most calls skip
+    // cur(), an emulated-TLS lookup below API 29
+    errno = 0;
+    if (th.reenters) {
+        // anything the handler calls back into the guest must start below the caller's frame
+        u32& hint = cur().sp_hint;
+        u32 saved = hint;
+        hint = sp;
+        th.h(c);
+        hint = saved;
+    } else {
+        th.h(c);
+    }
+    if (int e = errno) mem::wr32(cur().errno_addr, e);
+    ret = r[0] | u64(r[1]) << 32;
     return true;
 }
 

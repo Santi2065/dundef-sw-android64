@@ -74,7 +74,8 @@ u64 call_guest(u32 fn, const u32* args, size_t n);
 // recompiled code (recomp.cpp): marker SVCs at the entries of translated functions
 constexpr u32 kRecompThumbSvc = 255, kRecompArmSvc = 0xFFFFFE;
 u64 call_guest_exact(u32 fn, u32 r0, u32 r1, u32 r2, u32 r3, u32 sp);  // JIT, with this exact sp
-bool call_thunk_direct(u32 addr, std::array<u32, 16>& regs);  // an import's handler, if addr is a thunk
+// runs an import's handler and returns true, if addr is a thunk
+bool call_import(u32 addr, u32 r0, u32 r1, u32 r2, u32 r3, u32 sp, u32 lr, u64& ret);
 u32& guest_sp_hint();  // lowest guest sp in use by recompiled frames that called out (0 = none)
 using RecompFn = u64 (*)(u32, u32, u32, u32, u32, u32);
 RecompFn recomp_lookup(u32 addr);
@@ -84,7 +85,7 @@ inline u64 call_guest(u32 fn, std::initializer_list<u32> args) { return call_gue
 u32 guest_errno_addr();  // per-thread errno slot in guest memory
 u32 guest_thread_id();   // 32-bit id the guest sees as pthread_t
 void invalidate_guest_code(u32 addr, u32 len);  // after patching code this thread may have run
-extern std::atomic<u64> g_svc_count;  // guest->host calls, for the perf log
+extern std::atomic<u64> g_svc_count;  // guest->host calls, for the perf log (debug.ddport.profile)
 extern bool g_profile;
 void log_svc_top();
 void guest_profile_init(const GuestLib& lib);

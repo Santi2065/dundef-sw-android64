@@ -94,6 +94,8 @@ rc::Fn recomp_lookup(u32 a) {
 }
 
 u64 rc::call_miss(std::atomic<u64>& site, u32 t, u32 r0, u32 r1, u32 r2, u32 r3, u32 sp, u32 lr) {
+    u64 v;
+    if (call_import(t, r0, r1, r2, r3, sp, lr, v)) return v;  // GL, libc: most calls through a register
     if (const Slot* s = find(t)) {
         site.store(u64(s->index + 1) << 32 | t, std::memory_order_relaxed);
         return T[s->index](r0, r1, r2, r3, sp, lr);
@@ -120,23 +122,17 @@ void log_recomp_top() {
 
 u64 rc::call_addr(u32 t, u32 r0, u32 r1, u32 r2, u32 r3, u32 sp, u32 lr) {
     if (Fn f = recomp_lookup(t)) return f(r0, r1, r2, r3, sp, lr);
+    u64 v;
+    if (call_import(t, r0, r1, r2, r3, sp, lr, v)) return v;
+    if (g_profile) {
+        std::lock_guard lk(prof_lock);
+        prof_jit[t]++;
+    }
     // leaving translated code: anything that calls back into the guest must start below sp
     u32& hint = guest_sp_hint();
     u32 saved = hint;
     hint = sp;
-    std::array<u32, 16> r{r0, r1, r2, r3};
-    r[13] = sp;
-    r[14] = lr;
-    u64 v;
-    if (call_thunk_direct(t, r)) {
-        v = r[0] | u64(r[1]) << 32;
-    } else {
-        if (g_profile) {
-            std::lock_guard lk(prof_lock);
-            prof_jit[t]++;
-        }
-        v = call_guest_exact(t, r0, r1, r2, r3, sp);
-    }
+    v = call_guest_exact(t, r0, r1, r2, r3, sp);
     hint = saved;
     return v;
 }
