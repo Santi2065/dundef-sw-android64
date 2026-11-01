@@ -4,6 +4,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <cmath>
 #include <cstring>
 
 // everything here lives in the loader itself: generated code reaches B and T without the GOT
@@ -57,6 +58,15 @@ inline u32 LD8(u32 a) { return *reinterpret_cast<const u8*>(uintptr_t(a)); }
 inline void ST32(u32 a, u32 v) { memcpy(reinterpret_cast<void*>(uintptr_t(a)), &v, 4); }
 inline void ST16(u32 a, u32 v) { u16 h = u16(v); memcpy(reinterpret_cast<void*>(uintptr_t(a)), &h, 2); }
 inline void ST8(u32 a, u32 v) { *reinterpret_cast<u8*>(uintptr_t(a)) = u8(v); }
+// base + immediate, the form of most guest loads and stores: added in 64 bits, so the host load or
+// store takes the offset itself. Same address, as guest memory ends below 4GB.
+inline void* PA(u32 b, u32 off) { return reinterpret_cast<void*>(uintptr_t(b) + off); }
+inline u32 LD32(u32 b, u32 off) { u32 v; memcpy(&v, PA(b, off), 4); return v; }
+inline u32 LD16(u32 b, u32 off) { u16 v; memcpy(&v, PA(b, off), 2); return v; }
+inline u32 LD8(u32 b, u32 off) { return *static_cast<const u8*>(PA(b, off)); }
+inline void ST32(u32 b, u32 off, u32 v) { memcpy(PA(b, off), &v, 4); }
+inline void ST16(u32 b, u32 off, u32 v) { u16 h = u16(v); memcpy(PA(b, off), &h, 2); }
+inline void ST8(u32 b, u32 off, u32 v) { *static_cast<u8*>(PA(b, off)) = u8(v); }
 
 inline float u2f(u32 v) { float f; memcpy(&f, &v, 4); return f; }
 inline u32 f2u(float f) { u32 v; memcpy(&v, &f, 4); return v; }
@@ -90,7 +100,7 @@ inline u64 udiv64(u64 a, u64 b) { return b ? a / b : 0; }
 
 // libc imports translated code runs in place when the GOT slot holds the loader's thunk for them
 // (INLINE_IMPORTS in recomp.py)
-#define RC_IMPORTS(X) X(memcpy) X(memmove) X(memset) X(memcmp) X(malloc) X(free)
+#define RC_IMPORTS(X) X(memcpy) X(memmove) X(memset) X(memcmp) X(malloc) X(free) X(sqrtf) X(fmodf)
 #define RC_IMPORT_ID(name) IMP_##name,
 enum { RC_IMPORTS(RC_IMPORT_ID) kImports };
 extern u32 IMP[kImports];  // each one's thunk, 0 if the loader has none
@@ -205,3 +215,5 @@ inline void* P(u32 a) { return reinterpret_cast<void*>(uintptr_t(a)); }
 #define C_memcmp { r0 = u32(memcmp(rc::P(r0), rc::P(r1), r2)); }
 #define C_malloc { r0 = rc::guest_malloc(r0); }
 #define C_free rc::guest_free(r0);
+#define C_sqrtf { r0 = rc::f2u(sqrtf(rc::u2f(r0))); }
+#define C_fmodf { r0 = rc::f2u(fmodf(rc::u2f(r0), rc::u2f(r1))); }

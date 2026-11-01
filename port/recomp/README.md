@@ -16,6 +16,9 @@ python3 build.py path/to/com.trendy-7.6.apk --recompile   # needs the Android ND
   register allocation): other registers are callee-saved, so they are plain locals.
 - Registers are C locals and the flags four 0/1 locals; clang removes the flag work nobody reads.
   Memory is the identity-mapped guest arena, the stack is the guest stack.
+- A load or store whose offset is an immediate, or a register the analysis knows holds a small
+  constant (the GOT offsets of PIC code), adds it in 64 bits: the host instruction takes the
+  offset itself. Guest memory ends below 4GB, so the address is the same.
 - Code is found by recursive descent from each symbol. GCC's far jumps (`bl` inside the function,
   including to the cold blocks GCC moves past the end of a static function) become gotos; the
   literal pool after a call that never returns is data, and becomes a breakpoint.
@@ -28,10 +31,13 @@ python3 build.py path/to/com.trendy-7.6.apk --recompile   # needs the Android ND
   see it: the epilogue then returns directly.
 - Calls: direct `bl` goes through `rc::T[i]`. Calls through a GOT slot that holds one of the
   library's functions call it directly, guarded by a check that the slot still holds it; calls
-  through the slot of `memcpy`, `memmove`, `memset`, `memcmp`, `malloc` or `free` run the host
-  function in place, guarded the same way against the loader's thunk for it. Other calls through
-  the GOT and function pointers use a per-site cache of the translation, or reach an import's
-  handler straight from the thunk's address, or fall back to the JIT.
+  through the slot of `memcpy`, `memmove`, `memset`, `memcmp`, `malloc`, `free`, `sqrtf` or
+  `fmodf` run the host function in place, guarded the same way against the loader's thunk for it.
+  Other calls through the GOT and function pointers use a per-site cache that holds the host
+  function, backed by a small table of recent targets for sites that call many (virtual calls, the
+  script VM's natives). Imports the loader wraps with `IMPORT` (all of GL, most of libc) are found
+  there like translations, so their calls skip the thunk; anything else reaches an import's
+  handler from the thunk's address, or falls back to the JIT.
 - The libgcc soft-float, comparison and division helpers are replaced at each call site by the
   native operation, with libgcc's results (saturating conversions, NaN to 0, division by zero to 0).
 - ARM code: only the C++ `this`-adjusting thunks are translated. The rest is libgcc's C++

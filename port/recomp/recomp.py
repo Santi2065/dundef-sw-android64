@@ -137,7 +137,7 @@ ALIASES = {"__divsi3": "__aeabi_idiv", "__udivsi3": "__aeabi_uidiv", "__addsf3":
 
 # libc imports run in place, when the GOT slot holds the loader's thunk for them (RC_IMPORTS in
 # recomp_rt.h): most of the game's calls into the loader
-INLINE_IMPORTS = {"memcpy", "memmove", "memset", "memcmp", "malloc", "free"}
+INLINE_IMPORTS = {"memcpy", "memmove", "memset", "memcmp", "malloc", "free", "sqrtf", "fmodf"}
 
 
 class Unsupported(Exception):
@@ -290,7 +290,7 @@ class Thumb:
             self.redecode()
 
     def run(self):
-        self.tables, self.got_calls, self.skip, self.from_lr = {}, {}, {}, {}
+        self.tables, self.got_calls, self.skip, self.from_lr, self.const_off = {}, {}, {}, {}, set()
         self.decode()
         self.find_far_jumps()
         while self.find_tables():
@@ -310,8 +310,15 @@ class Thumb:
                     self.got_calls[a] = target
                 elif self.elf.slot_imports.get(v[1]) in INLINE_IMPORTS:
                     self.got_calls[a] = self.elf.slot_imports[v[1]]
+        # register offsets that hold a small constant (GOT offsets, mostly) are added in 64 bits like
+        # immediate ones: clang sees the same constant and folds it into the host load
+        for a, st in self.states.items():
+            if self.elf.u16(a) >> 12 == 5:
+                v = st[(self.elf.u16(a) >> 6) & 7]
+                if v and v[0] == "C" and v[1] < 1 << 24:
+                    self.const_off.add(a)
         self.plan_frame()
-        if self.got_calls or self.skip:
+        if self.got_calls or self.skip or self.const_off:
             self.redecode()
         # a switch-shaped jump the analysis could not resolve (target = loaded word + register):
         # leave the whole function to the JIT
@@ -868,7 +875,7 @@ class Thumb:
 
         if i >> 12 == 5:  # load/store register offset
             ro = REG[(i >> 6) & 7]
-            addr = f"{REG[rs]} + {ro}"
+            addr = f"{REG[rs]}, {ro}" if a in self.const_off else f"{REG[rs]} + {ro}"
             op = (i >> 9) & 7
             if self.from_lr.get(a):
                 return 2, [f"{REG[rd]} = lr_in;"], True, []
@@ -880,7 +887,7 @@ class Thumb:
 
         if i >> 13 == 3:  # load/store immediate offset (word, byte)
             byte, load, off = (i >> 12) & 1, (i >> 11) & 1, (i >> 6) & 31
-            addr = f"{REG[rs]} + {off if byte else off * 4}u"
+            addr = f"{REG[rs]}, {off if byte else off * 4}u"
             if load:
                 if self.from_lr.get(a):
                     return 2, [f"{REG[rd]} = lr_in;"], True, []
@@ -888,13 +895,13 @@ class Thumb:
             return 2, [f"{'ST8' if byte else 'ST32'}({addr}, {REG[rd]});"], True, []
 
         if i >> 12 == 8:  # halfword immediate
-            addr = f"{REG[rs]} + {((i >> 6) & 31) * 2}u"
+            addr = f"{REG[rs]}, {((i >> 6) & 31) * 2}u"
             if i & 0x800:
                 return 2, [f"{REG[rd]} = LD16({addr});"], True, []
             return 2, [f"ST16({addr}, {REG[rd]});"], True, []
 
         if i >> 12 == 9:  # sp-relative
-            d, addr = REG[(i >> 8) & 7], f"sp + {(i & 0xff) * 4}u"
+            d, addr = REG[(i >> 8) & 7], f"sp, {(i & 0xff) * 4}u"
             if self.from_lr.get(a):
                 return 2, [f"{d} = lr_in;"], True, []
             return 2, [f"{d} = LD32({addr});" if i & 0x800 else f"ST32({addr}, {d});"], True, []
@@ -917,17 +924,17 @@ class Thumb:
             if i & 0x800:  # pop
                 extra = 15 if i & 0x100 else None
                 lr = self.from_lr.get(a, ())
-                lines = [f"{REG[n]} = {'lr_in' if n in lr else f'LD32(sp + {4 * k}u)'};" for k, n in enumerate(regs)]
+                lines = [f"{REG[n]} = {'lr_in' if n in lr else f'LD32(sp, {4 * k}u)'};" for k, n in enumerate(regs)]
                 total = len(regs) + (extra is not None)
                 if extra is None:
                     return 2, lines + [f"sp += {4 * total}u;"], True, []
                 if 15 in lr:
                     return 2, lines + ["return RET;"], False, []
-                return 2, lines + [f"{{ u32 t_ = LD32(sp + {4 * len(regs)}u); sp += {4 * total}u; JUMP(t_); }}"], False, []
+                return 2, lines + [f"{{ u32 t_ = LD32(sp, {4 * len(regs)}u); sp += {4 * total}u; JUMP(t_); }}"], False, []
             if i & 0x100:
                 regs.append(14)
             n, skip = len(regs), self.skip.get(a, ())
-            lines = [f"sp -= {4 * n}u;"] + [f"ST32(sp + {4 * k}u, {REG[r_]});" for k, r_ in enumerate(regs) if r_ not in skip]
+            lines = [f"sp -= {4 * n}u;"] + [f"ST32(sp, {4 * k}u, {REG[r_]});" for k, r_ in enumerate(regs) if r_ not in skip]
             return 2, lines, True, []
 
         if i >> 12 == 12:  # stmia/ldmia
@@ -937,12 +944,12 @@ class Thumb:
                 raise Unsupported("empty ldm/stm")
             if i & 0x800:
                 lr = self.from_lr.get(a, ())
-                lines = [f"{{ u32 a_ = {b};"] + [f"{REG[n]} = {'lr_in' if n in lr else f'LD32(a_ + {4 * k}u)'};"
+                lines = [f"{{ u32 a_ = {b};"] + [f"{REG[n]} = {'lr_in' if n in lr else f'LD32(a_, {4 * k}u)'};"
                                                for k, n in enumerate(regs)]
                 if base not in regs:
                     lines.append(f"{b} = a_ + {4 * len(regs)}u;")
                 return 2, lines + ["}"], True, []
-            lines = [f"{{ u32 a_ = {b};"] + [f"ST32(a_ + {4 * k}u, {REG[n]});" for k, n in enumerate(regs)]
+            lines = [f"{{ u32 a_ = {b};"] + [f"ST32(a_, {4 * k}u, {REG[n]});" for k, n in enumerate(regs)]
             return 2, lines + [f"{b} = a_ + {4 * len(regs)}u; }}"], True, []
 
         if i >> 12 == 13:  # conditional branch / swi

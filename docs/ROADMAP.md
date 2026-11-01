@@ -24,12 +24,18 @@ it into the loader (see `port/recomp/README.md`). State on 2026-11-01:
   one stack slot) and a few dozen functions with instructions the translator does not handle.
 - Function prologues no longer store the caller's registers or the return address (211k store
   instructions gone from the code), and calls through the GOT to the game's own functions are direct.
-- Calls into the loader's imports (GL, libc; about 1.15 million per second in the tavern) go
-  straight to the handler: the thunk's address gives its id, with no hash lookup, no shared
-  counter and no TLS lookup unless the call fails or re-enters the guest. memcpy, memmove,
-  memset, memcmp, malloc and free (65% of those calls) run in place at the call site, which
-  leaves about 400k calls per second, all GL. In the emulator this cut the import path from 16%
-  of the game's CPU samples to under 3%.
+- Calls into the loader's imports (GL, libc; about 1.15 million per second in the tavern) skip
+  the thunks: memcpy, memmove, memset, memcmp, malloc, free, sqrtf and fmodf run in place at the
+  call site, and every import wrapped with `IMPORT` (all of GL, most of libc) has a direct entry
+  that the call-site caches reach like a translated function. About 18k calls per second still
+  go through a thunk (atomics, clock_gettime, pthread). In the emulator the call path went from
+  16% of the loader library's CPU samples to 2%.
+- Call sites with many targets (virtual calls, the script VM's natives) find them in a small
+  table of recent targets before the full one.
+- Loads and stores with a constant offset (1.36 of the 1.45 million in the code) add it in 64
+  bits, so the host instruction takes it, and the loader exports only JNI_OnLoad, so generated
+  code reaches its globals without the GOT. With the direct imports: 8% less CPU in the loader's
+  library than the build before them (emulator, tavern, alternating runs).
 - GL calls that would not change the context's state (rebinding the bound buffer or texture,
   setting a vertex attribute to what it already is) are skipped: about 50k of the 400k per second
   in the tavern. The cache is reset whenever the game creates or switches its EGL context.
