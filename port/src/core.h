@@ -196,20 +196,23 @@ struct VaReader {
 };
 
 // The same call made by recompiled code, which has the registers in hand: no thunk, no lookup.
-// Errno is false for functions that report errors some other way (GL).
-template <auto F, bool Errno>
+// Errno is false for functions that report errors some other way (GL, atomics).
+template <Handler H, bool Errno>
 u64 direct(u32 r0, u32 r1, u32 r2, u32 r3, u32 sp, u32) {
     std::array<u32, 16> r{r0, r1, r2, r3};
     r[13] = sp;
     Ctx c{r};
     if constexpr (Errno) errno = 0;
-    wrap<F>(c);
+    H(c);
     if constexpr (Errno)
         if (int e = errno) mem::wr32(guest_errno_addr(), e);
     return r[0] | u64(r[1]) << 32;
 }
+// an import with a direct entry; H must not call back into the guest
+template <Handler H, bool Errno = true>
+void import_h(const char* name) { register_import(name, H, direct<H, Errno>); }
 template <auto F, bool Errno = true>
-void import_fn(const char* name) { register_import(name, wrap<F>, direct<F, Errno>); }
+void import_fn(const char* name) { import_h<wrap<F>, Errno>(name); }
 
 #define IMPORT(name) import_fn<static_cast<decltype(&::name)>(&::name)>(#name)
 #define IMPORT_T(name, type) import_fn<static_cast<std::add_pointer_t<type>>(&::name)>(#name)

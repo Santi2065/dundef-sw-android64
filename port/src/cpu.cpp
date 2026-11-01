@@ -421,8 +421,8 @@ void init_pthread() {
         mem::wr32(c.arg(0), 0);
         c.ret(0);
     });
-    register_import("pthread_mutex_lock", [](Ctx& c) { c.ret(pthread_mutex_lock(host_mutex(c.arg(0)))); });
-    register_import("pthread_mutex_unlock", [](Ctx& c) { c.ret(pthread_mutex_unlock(host_mutex(c.arg(0)))); });
+    import_h<[](Ctx& c) { c.ret(pthread_mutex_lock(host_mutex(c.arg(0)))); }>("pthread_mutex_lock");
+    import_h<[](Ctx& c) { c.ret(pthread_mutex_unlock(host_mutex(c.arg(0)))); }>("pthread_mutex_unlock");
     register_import("pthread_cond_init", [](Ctx& c) {
         mem::wr32(c.arg(0), 0);
         host_cond(c.arg(0));
@@ -455,14 +455,14 @@ void init_pthread() {
         c.ret(r);
     });
     IMPORT(pthread_key_delete);
-    register_import("pthread_getspecific", [](Ctx& c) {
+    import_h<[](Ctx& c) {
         c.ret(static_cast<u32>(reinterpret_cast<uintptr_t>(pthread_getspecific(c.arg(0)))));
-    });
-    register_import("pthread_setspecific", [](Ctx& c) {
+    }>("pthread_getspecific");
+    import_h<[](Ctx& c) {
         c.ret(pthread_setspecific(c.arg(0), reinterpret_cast<void*>(static_cast<uintptr_t>(c.arg(1)))));
-    });
+    }>("pthread_setspecific");
 
-    register_import("pthread_self", [](Ctx& c) { c.ret(guest_thread_id()); });
+    import_h<[](Ctx& c) { c.ret(guest_thread_id()); }, false>("pthread_self");
     register_import("pthread_create", [](Ctx& c) {
         u32 tid = next_tid++;
         auto* si = new StartInfo{c.arg(2), c.arg(3), tid};
@@ -502,13 +502,13 @@ void init_pthread() {
     });
 
     // old bionic atomics: cmpxchg returns 0 on success, the others return the old value
-    register_import("__atomic_cmpxchg", [](Ctx& c) {
+    import_h<[](Ctx& c) {
         s32 expected = c.arg(0);
         c.ret(!mem::h<std::atomic<s32>>(c.arg(2))->compare_exchange_strong(expected, c.arg(1)));
-    });
-    register_import("__atomic_swap", [](Ctx& c) { c.ret(mem::h<std::atomic<s32>>(c.arg(1))->exchange(c.arg(0))); });
-    register_import("__atomic_inc", [](Ctx& c) { c.ret(mem::h<std::atomic<s32>>(c.arg(0))->fetch_add(1)); });
-    register_import("__atomic_dec", [](Ctx& c) { c.ret(mem::h<std::atomic<s32>>(c.arg(0))->fetch_sub(1)); });
+    }, false>("__atomic_cmpxchg");
+    import_h<[](Ctx& c) { c.ret(mem::h<std::atomic<s32>>(c.arg(1))->exchange(c.arg(0))); }, false>("__atomic_swap");
+    import_h<[](Ctx& c) { c.ret(mem::h<std::atomic<s32>>(c.arg(0))->fetch_add(1)); }, false>("__atomic_inc");
+    import_h<[](Ctx& c) { c.ret(mem::h<std::atomic<s32>>(c.arg(0))->fetch_sub(1)); }, false>("__atomic_dec");
 }
 
 // ---------------------------------------------------------------- guest profiler

@@ -495,19 +495,20 @@ void init_libc() {
     });
     IMPORT(clock);
     register_import("difftime", [](Ctx& c) { write_ret(c, static_cast<double>(static_cast<s32>(c.arg(0)) - static_cast<s32>(c.arg(1)))); });
-    register_import("gettimeofday", [](Ctx& c) {
+    import_h<[](Ctx& c) {
         timeval tv;
         int r = gettimeofday(&tv, nullptr);
         if (c.arg(0)) tv_to_guest(tv, c.arg(0));
         c.ret(r);
-    });
-    register_import("clock_gettime", [](Ctx& c) {
+    }>("gettimeofday");
+    // the game reads the clock millions of times a second while loading
+    import_h<[](Ctx& c) {
         timespec ts;
         int r = clock_gettime(c.arg(0), &ts);
         mem::wr32(c.arg(1), ts.tv_sec);
         mem::wr32(c.arg(1) + 4, ts.tv_nsec);
         c.ret(r);
-    });
+    }>("clock_gettime");
     register_import("gmtime_r", [](Ctx& c) {
         time_t t = static_cast<s32>(mem::rd32(c.arg(0)));
         tm r;
