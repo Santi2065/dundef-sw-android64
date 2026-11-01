@@ -95,6 +95,8 @@ void log_guest_top();  // debug.ddport.profile 2: per-function instruction count
 // ---------------------------------------------------------------- module init
 void init_libc();
 void init_gl();
+void gl_state_reset();                  // the GL context was (re)created or made current
+extern std::atomic<u64> g_gl_skipped;  // GL calls that would not change state (debug.ddport.profile)
 void init_pthread();
 void init_softfp(const GuestLib& lib);
 struct _JNIEnv;

@@ -30,6 +30,9 @@ it into the loader (see `port/recomp/README.md`). State on 2026-11-01:
   memset, memcmp, malloc and free (65% of those calls) run in place at the call site, which
   leaves about 400k calls per second, all GL. In the emulator this cut the import path from 16%
   of the game's CPU samples to under 3%.
+- GL calls that would not change the context's state (rebinding the bound buffer or texture,
+  setting a vertex attribute to what it already is) are skipped: about 50k of the 400k per second
+  in the tavern. The cache is reset whenever the game creates or switches its EGL context.
 - Emulator: menus, the tavern and The Deeper Well run correctly at 60 fps; the game's two busiest
   threads use about a third of a core instead of 71% with the JIT.
 - OnePlus Pad 3 (arm64): runs well and the device stays cool.

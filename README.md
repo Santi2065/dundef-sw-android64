@@ -274,7 +274,7 @@ adb logcat -s ddport                        # loader messages + a "perf:" fps li
 adb shell setprop debug.ddport.novsync 1    # disable vsync to measure uncapped fps
 adb shell setprop debug.ddport.hudalign 0   # wide-phone HUD: 0 = left (stock), 1 = centered (default), 2 = right
 adb shell setprop debug.ddport.selftest 1   # compare the float/division replacements with libgcc at startup
-adb shell setprop debug.ddport.profile 1    # host calls/s and the most-called imports every 5 s
+adb shell setprop debug.ddport.profile 1    # host calls/s, skipped GL calls/s and the top imports every 5 s
 adb shell setprop debug.ddport.profile 2    # also count guest instructions per function (slow)
 ```
 

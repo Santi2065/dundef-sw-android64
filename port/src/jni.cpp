@@ -145,7 +145,7 @@ std::vector<jvalue> read_jvalues(const Member& m, u32 arr) {
 void count_frame() {
     static std::atomic<u32> frames{0};
     static std::atomic<int64_t> last{0};
-    static u64 last_svc = 0;
+    static u64 last_svc = 0, last_skipped = 0;
     frames++;
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -153,10 +153,13 @@ void count_frame() {
     if (now - prev >= 5 && last.compare_exchange_strong(prev, now)) {
         u64 svc = g_svc_count.load();
         if (!prev) frames = 0;
-        else if (g_profile) LOGI("perf: %.1f fps, %llu host calls/s", frames.exchange(0) / double(now - prev),
-                                 static_cast<unsigned long long>((svc - last_svc) / (now - prev)));
+        else if (g_profile) LOGI("perf: %.1f fps, %llu host calls/s, %llu redundant GL calls/s skipped",
+                                 frames.exchange(0) / double(now - prev),
+                                 static_cast<unsigned long long>((svc - last_svc) / (now - prev)),
+                                 static_cast<unsigned long long>((g_gl_skipped - last_skipped) / (now - prev)));
         else LOGI("perf: %.1f fps", frames.exchange(0) / double(now - prev));
         last_svc = svc;
+        last_skipped = g_gl_skipped;
         if (g_profile) {
             log_svc_top();
             log_recomp_top();
@@ -182,6 +185,7 @@ void call_java(Ctx& c, Kind k, char ret, int mode /*0 = ..., 1 = V, 2 = A*/) {
     Member m = mget(c.arg(first - 1));
     auto mid = static_cast<jmethodID>(m.id);
     if (m.name == "JavaCallback_swapBuffers") count_frame();
+    else if (m.name.find("EGL") != std::string::npos || m.name.find("akeCurrent") != std::string::npos) gl_state_reset();
     std::vector<jvalue> a;
     if (mode == 2) a = read_jvalues(m, c.arg(first));
     else if (mode == 1) a = read_args(m, {nullptr, c.arg(first)});

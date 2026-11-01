@@ -36,17 +36,112 @@ u32 guest_str(const void* key, const char* s) {
     if (!slot) slot = mem::strdup(s);
     return slot;
 }
+
+// ---------------------------------------------------------------- redundant state
+// The game sets every vertex attribute and rebinds its buffers and textures for each draw; about
+// a fifth of those calls change nothing. This copy of the context's state skips them. The game has
+// one context, recreated when it comes back from the background: it asks Java for that through
+// JNI, which calls gl_state_reset().
+constexpr GLuint kUnknown = ~0u;
+struct Attrib {
+    GLint size;
+    GLenum type;
+    GLboolean norm;
+    GLsizei stride;
+    const void* ptr;
+    GLuint buffer;  // the GL_ARRAY_BUFFER the pointer refers to
+    bool operator==(const Attrib&) const = default;
+};
+struct {
+    GLuint buffer[2];       // GL_ARRAY_BUFFER, GL_ELEMENT_ARRAY_BUFFER
+    Attrib attrib[16];
+    GLenum unit;            // active texture unit
+    GLuint texture[32][2];  // per unit: GL_TEXTURE_2D, GL_TEXTURE_CUBE_MAP
+    u8 cap[9];              // 0 off, 1 on, anything else unknown
+} st;
+
+void skipped() {
+    if (g_profile) g_gl_skipped.fetch_add(1, std::memory_order_relaxed);
+}
+
+void bind_buffer(GLenum target, GLuint b) {
+    int k = target == GL_ARRAY_BUFFER ? 0 : target == GL_ELEMENT_ARRAY_BUFFER ? 1 : -1;
+    if (k >= 0 && st.buffer[k] == b) return skipped();
+    glBindBuffer(target, b);
+    if (k >= 0) st.buffer[k] = b;
+}
+void delete_buffers(GLsizei n, const GLuint* ids) {
+    glDeleteBuffers(n, ids);  // unbinds them, from the attributes too
+    memset(st.buffer, 0xff, sizeof st.buffer);
+    memset(st.attrib, 0xff, sizeof st.attrib);
+}
+void attrib_pointer(GLuint i, GLint size, GLenum type, GLboolean norm, GLsizei stride, const void* ptr) {
+    Attrib a{size, type, norm, stride, ptr, st.buffer[0]};
+    if (i < 16 && a.buffer != kUnknown && st.attrib[i] == a) return skipped();
+    glVertexAttribPointer(i, size, type, norm, stride, ptr);
+    if (i < 16) st.attrib[i] = a;
+}
+void active_texture(GLenum unit) {
+    if (st.unit == unit) return skipped();
+    glActiveTexture(unit);
+    st.unit = unit;
+}
+void bind_texture(GLenum target, GLuint t) {
+    u32 u = st.unit - GL_TEXTURE0;
+    int k = target == GL_TEXTURE_2D ? 0 : target == GL_TEXTURE_CUBE_MAP ? 1 : -1;
+    GLuint* slot = u < 32 && k >= 0 ? &st.texture[u][k] : nullptr;
+    if (slot && *slot == t) return skipped();
+    glBindTexture(target, t);
+    if (slot) *slot = t;
+}
+void delete_textures(GLsizei n, const GLuint* ids) {
+    glDeleteTextures(n, ids);  // unbinds them in every unit
+    memset(st.texture, 0xff, sizeof st.texture);
+}
+int cap_index(GLenum cap) {
+    switch (cap) {
+        case GL_BLEND: return 0;
+        case GL_CULL_FACE: return 1;
+        case GL_DEPTH_TEST: return 2;
+        case GL_DITHER: return 3;
+        case GL_POLYGON_OFFSET_FILL: return 4;
+        case GL_SAMPLE_ALPHA_TO_COVERAGE: return 5;
+        case GL_SAMPLE_COVERAGE: return 6;
+        case GL_SCISSOR_TEST: return 7;
+        case GL_STENCIL_TEST: return 8;
+        default: return -1;
+    }
+}
+template <bool On>
+void set_cap(GLenum cap) {
+    int k = cap_index(cap);
+    if (k >= 0 && st.cap[k] == On) return skipped();
+    On ? glEnable(cap) : glDisable(cap);
+    if (k >= 0) st.cap[k] = On;
+}
 }  // namespace
 
+std::atomic<u64> g_gl_skipped{0};
+void gl_state_reset() { memset(&st, 0xff, sizeof st); }
+
 void init_gl() {
-    IMPORT(glActiveTexture); IMPORT(glAttachShader); IMPORT(glBindAttribLocation); IMPORT(glBindBuffer);
-    IMPORT(glBindFramebuffer); IMPORT(glBindRenderbuffer); IMPORT(glBindTexture); IMPORT(glBlendEquationSeparate);
+    gl_state_reset();
+    register_import("glBindBuffer", wrap<bind_buffer>);
+    register_import("glDeleteBuffers", wrap<delete_buffers>);
+    register_import("glVertexAttribPointer", wrap<attrib_pointer>);
+    register_import("glActiveTexture", wrap<active_texture>);
+    register_import("glBindTexture", wrap<bind_texture>);
+    register_import("glDeleteTextures", wrap<delete_textures>);
+    register_import("glEnable", wrap<set_cap<true>>);
+    register_import("glDisable", wrap<set_cap<false>>);
+    IMPORT(glAttachShader); IMPORT(glBindAttribLocation);
+    IMPORT(glBindFramebuffer); IMPORT(glBindRenderbuffer); IMPORT(glBlendEquationSeparate);
     IMPORT(glBlendFuncSeparate); IMPORT(glBufferData); IMPORT(glCheckFramebufferStatus);
     IMPORT(glClearColor); IMPORT(glClearDepthf); IMPORT(glClearStencil); IMPORT(glColorMask); IMPORT(glCompileShader);
-    IMPORT(glCompressedTexImage2D); IMPORT(glCreateProgram); IMPORT(glCreateShader); IMPORT(glDeleteBuffers);
+    IMPORT(glCompressedTexImage2D); IMPORT(glCreateProgram); IMPORT(glCreateShader);
     IMPORT(glDeleteFramebuffers); IMPORT(glDeleteProgram); IMPORT(glDeleteRenderbuffers); IMPORT(glDeleteShader);
-    IMPORT(glDeleteTextures); IMPORT(glDepthFunc); IMPORT(glDepthMask); IMPORT(glDepthRangef); IMPORT(glDisable);
-    IMPORT(glDisableVertexAttribArray); IMPORT(glDrawArrays); IMPORT(glDrawElements); IMPORT(glEnable);
+    IMPORT(glDepthFunc); IMPORT(glDepthMask); IMPORT(glDepthRangef);
+    IMPORT(glDisableVertexAttribArray); IMPORT(glDrawArrays); IMPORT(glDrawElements);
     IMPORT(glEnableVertexAttribArray); IMPORT(glFinish); IMPORT(glFramebufferRenderbuffer);
     IMPORT(glFramebufferTexture2D); IMPORT(glFrontFace); IMPORT(glGenBuffers); IMPORT(glGenFramebuffers);
     IMPORT(glGenRenderbuffers); IMPORT(glGenTextures); IMPORT(glGetActiveUniform); IMPORT(glGetAttribLocation);
@@ -56,7 +151,7 @@ void init_gl() {
     IMPORT(glRenderbufferStorage); IMPORT(glScissor); IMPORT(glStencilFunc); IMPORT(glStencilMask);
     IMPORT(glStencilOp); IMPORT(glTexImage2D); IMPORT(glTexParameterf); IMPORT(glTexParameteri);
     IMPORT(glUniform1fv); IMPORT(glUniform1i); IMPORT(glUniform2f); IMPORT(glUniform3fv); IMPORT(glUniform4fv);
-    IMPORT(glUniformMatrix4fv); IMPORT(glUseProgram); IMPORT(glValidateProgram); IMPORT(glVertexAttribPointer);
+    IMPORT(glUniformMatrix4fv); IMPORT(glUseProgram); IMPORT(glValidateProgram);
     IMPORT(glViewport);
 
     // testing aid: `adb shell setprop debug.ddport.novsync 1` lets frames run past the display's vsync
