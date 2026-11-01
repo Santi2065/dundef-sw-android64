@@ -68,6 +68,7 @@ u32 make_thunk(Handler h, const char* name, bool reenters = false);  // guest ad
 void register_import(const char* name, Handler h);
 void hook_guest(u32 addr, Handler h, const char* name);
 u32 import_address(const char* name);  // 0 if nobody provides it
+u32 import_thunk(const char* name);    // the thunk import_address already made for it, or 0
 void register_data(const char* name, u32 guest_addr);
 
 u64 call_guest(u32 fn, const u32* args, size_t n);

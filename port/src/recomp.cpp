@@ -19,7 +19,13 @@
 
 namespace rc {
 u32 B;
+u32 IMP[kImports];
+u32 guest_malloc(u32 n) {
+    if (n >= (256u << 20)) LOGW("guest malloc(%u MB)", n >> 20);
+    return mem::g(mem::alloc(n));
 }
+void guest_free(u32 p) { mem::free(mem::h(p)); }
+}  // namespace rc
 
 namespace {
 // open addressing, guest address (Thumb bit included) -> translation
@@ -196,6 +202,9 @@ void init_recomp(const GuestLib& lib) {
         insert(a, rc::kCount + extra);
         extra++;
     }
+#define RC_IMPORT_NAME(name) #name,
+    const char* imports[] = {RC_IMPORTS(RC_IMPORT_NAME)};
+    for (u32 k = 0; k < rc::kImports; k++) rc::IMP[k] = import_thunk(imports[k]);
     invalidate_guest_code(lib.base, lib.code_end - lib.base);
     LOGI("recompiled code: %zu of %u functions native (%u left to the JIT by the translator, %u patched)",
          on.size(), rc::kCount, skipped, changed);

@@ -90,6 +90,13 @@ u32 import_address(const char* name) {
     return 0;
 }
 
+u32 import_thunk(const char* name) {
+    std::lock_guard lk(thunk_lock);
+    for (u32 id = 0; id < thunks.size(); id++)
+        if (thunks[id].h && !thunks[id].hook && !strcmp(thunks[id].name, name)) return thunk_area + id * 8;
+    return 0;
+}
+
 // ---------------------------------------------------------------- guest threads
 namespace {
 struct GuestThread final : Dynarmic::A32::UserCallbacks {

@@ -26,8 +26,10 @@ it into the loader (see `port/recomp/README.md`). State on 2026-11-01:
   instructions gone from the code), and calls through the GOT to the game's own functions are direct.
 - Calls into the loader's imports (GL, libc; about 1.15 million per second in the tavern) go
   straight to the handler: the thunk's address gives its id, with no hash lookup, no shared
-  counter and no TLS lookup unless the call fails or re-enters the guest. In the emulator this
-  cut the import path from 16% of the game's CPU samples to 6%.
+  counter and no TLS lookup unless the call fails or re-enters the guest. memcpy, memmove,
+  memset, memcmp, malloc and free (65% of those calls) run in place at the call site, which
+  leaves about 400k calls per second, all GL. In the emulator this cut the import path from 16%
+  of the game's CPU samples to under 3%.
 - Emulator: menus, the tavern and The Deeper Well run correctly at 60 fps; the game's two busiest
   threads use about a third of a core instead of 71% with the JIT.
 - OnePlus Pad 3 (arm64): runs well and the device stays cool.
@@ -35,9 +37,7 @@ it into the loader (see `port/recomp/README.md`). State on 2026-11-01:
 Next:
 
 1. Longer play sessions and full waves of combat on more devices.
-2. memcpy, malloc, free, memset and memcmp are 65% of the import calls: the translator could call
-   them in place, as it does libgcc's helpers, when the GOT slot still holds the loader's thunk.
-3. A profile on a phone (simpleperf) to find what else is worth translating differently. In the
+2. A profile on a phone (simpleperf) to find what else is worth translating differently. In the
    emulator the rest of the time is mostly the emulator's own GL transport, which a phone does
    not have.
 

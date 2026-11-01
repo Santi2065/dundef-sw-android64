@@ -81,6 +81,16 @@ inline u64 sdiv64(u64 a, u64 b) {
     return u64(s64(a) / s64(b));
 }
 inline u64 udiv64(u64 a, u64 b) { return b ? a / b : 0; }
+
+// libc imports translated code runs in place when the GOT slot holds the loader's thunk for them
+// (INLINE_IMPORTS in recomp.py)
+#define RC_IMPORTS(X) X(memcpy) X(memmove) X(memset) X(memcmp) X(malloc) X(free)
+#define RC_IMPORT_ID(name) IMP_##name,
+enum { RC_IMPORTS(RC_IMPORT_ID) kImports };
+extern u32 IMP[kImports];  // each one's thunk, 0 if the loader has none
+u32 guest_malloc(u32 n);
+void guest_free(u32 p);
+inline void* P(u32 a) { return reinterpret_cast<void*>(uintptr_t(a)); }
 }  // namespace rc
 
 // generated code: `using namespace rc;`, then the macros below
@@ -180,3 +190,11 @@ inline u64 udiv64(u64 a, u64 b) { return b ? a / b : 0; }
     rc::ST32(p_, u32(m_)); rc::ST32(p_ + 4, u32(m_ >> 32)); SET64(q_); }
 #define H_gnu_ldivmod_helper DIVMOD_HELPER(rc::sdiv64)
 #define H_gnu_uldivmod_helper DIVMOD_HELPER(rc::udiv64)
+
+// ---- libc imports (guest pointers are host pointers)
+#define C_memcpy memcpy(rc::P(r0), rc::P(r1), r2);
+#define C_memmove memmove(rc::P(r0), rc::P(r1), r2);
+#define C_memset memset(rc::P(r0), int(r1), r2);
+#define C_memcmp { r0 = u32(memcmp(rc::P(r0), rc::P(r1), r2)); }
+#define C_malloc { r0 = rc::guest_malloc(r0); }
+#define C_free rc::guest_free(r0);

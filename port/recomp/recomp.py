@@ -79,6 +79,7 @@ class Elf:
             self.symbols.append((value, size, self.data[o:self.data.index(b"\0", o)].decode()))
         # GOT slots whose run-time value is known: functions of this library
         self.slot_targets = {}
+        self.slot_imports = {}  # GOT slot -> name of the import the loader puts there
         for start, size in ((tags.get(17), tags.get(18)), (tags.get(23), tags.get(2))):
             if not start:
                 continue
@@ -87,6 +88,9 @@ class Elf:
                 kind, sym = info & 0xff, info >> 8
                 if kind in (21, 22) and sym in defined:  # GLOB_DAT, JUMP_SLOT
                     self.slot_targets[off] = defined[sym]
+                elif kind in (21, 22):
+                    o = self.off(strtab + self.u32(symtab + 16 * sym))
+                    self.slot_imports[off] = self.data[o:self.data.index(b"\0", o)].decode()
                 elif kind == 2 and sym in defined:  # ABS32: symbol + addend in place
                     self.slot_targets[off] = (defined[sym] + self.u32(off)) & 0xffffffff
                 elif kind == 23:  # RELATIVE: base + the value in place
@@ -129,6 +133,11 @@ ALIASES = {"__divsi3": "__aeabi_idiv", "__udivsi3": "__aeabi_uidiv", "__addsf3":
            "__div0": "__aeabi_idiv0", "__eqsf2": "__cmpsf2", "__nesf2": "__cmpsf2", "__ltsf2": "__lesf2",
            "__gesf2": "__gtsf2", "__eqdf2": "__cmpdf2", "__nedf2": "__cmpdf2", "__ltdf2": "__ledf2",
            "__gedf2": "__gtdf2"}
+
+
+# libc imports run in place, when the GOT slot holds the loader's thunk for them (RC_IMPORTS in
+# recomp_rt.h): most of the game's calls into the loader
+INLINE_IMPORTS = {"memcpy", "memmove", "memset", "memcmp", "malloc", "free"}
 
 
 class Unsupported(Exception):
@@ -287,8 +296,9 @@ class Thumb:
         while self.find_tables():
             self.redecode()
             self.find_far_jumps()
-        # calls through GOT slots that hold a libgcc helper (it becomes inline code) or one of the
-        # library's functions (called directly), when the slot still holds it at run time
+        # calls through GOT slots that hold a libgcc helper (it becomes inline code), one of the
+        # library's functions (called directly) or a libc import (run in place), when the slot
+        # still holds it at run time
         for a, st in self.states.items():
             i = self.elf.u16(a)
             if i & 0xff87 != 0x4780:  # blx rm
@@ -298,6 +308,8 @@ class Thumb:
                 target = self.elf.slot_targets.get(v[1])
                 if target in self.p.helpers or target in self.p.index:
                     self.got_calls[a] = target
+                elif self.elf.slot_imports.get(v[1]) in INLINE_IMPORTS:
+                    self.got_calls[a] = self.elf.slot_imports[v[1]]
         self.plan_frame()
         if self.got_calls or self.skip:
             self.redecode()
@@ -832,26 +844,22 @@ class Thumb:
                 if d == 15:
                     return 2, self.jump_reg(r(m)), False, []
                 return 2, [f"{REG[d]} = {r(m)};"], True, []
-            if i & 0x80 and a in self.got_calls and self.got_calls[a] not in self.p.helpers:
-                ret = self.B((a + 2) | 1)  # one of the library's functions through the GOT
-                target = self.got_calls[a]
-                self.p.stats["direct GOT calls"] += 1
-                return 2, [f"if ({r(m)} == {self.B(target)}) {{ u64 t_ = CALLF({self.p.index[target]}, {self.B(target)}, {ret});"
-                           f" r0 = (u32)t_; r1 = (u32)(t_ >> 32); }} else "
-                           f"{{ static std::atomic<u64> c_{{0}}; u64 v_ = rc::call_cached(c_, {r(m)}, r0, r1, r2, r3, sp, {ret});"
-                           f" r0 = (u32)v_; r1 = (u32)(v_ >> 32); }}", f"lr = {ret};"], True, []
-            if i & 0x80 and a in self.got_calls:  # a libgcc helper through the GOT
-                ret = self.B((a + 2) | 1)
-                target = self.got_calls[a]
-                name = self.p.helpers[target]
-                self.p.stats["inlined " + name] += 1
-                return 2, [f"if ({r(m)} == {self.B(target)}) {{ H_{name[2:]} }} else "
-                           f"{{ static std::atomic<u64> c_{{0}}; u64 v_ = rc::call_cached(c_, {r(m)}, r0, r1, r2, r3, sp, {ret});"
-                           f" r0 = (u32)v_; r1 = (u32)(v_ >> 32); }}", f"lr = {ret};"], True, []
             if i & 0x80:  # blx register
                 ret = self.B((a + 2) | 1)
-                return 2, [f"{{ static std::atomic<u64> c_{{0}}; u64 v_ = rc::call_cached(c_, {r(m)}, r0, r1, r2, r3, sp, {ret});"
-                           f" r0 = (u32)v_; r1 = (u32)(v_ >> 32); }}", f"lr = {ret};"], True, []
+                cached = (f"{{ static std::atomic<u64> c_{{0}}; u64 v_ = rc::call_cached(c_, {r(m)}, r0, r1, r2, r3, sp, {ret});"
+                          f" r0 = (u32)v_; r1 = (u32)(v_ >> 32); }}")
+                target = self.got_calls.get(a)
+                if isinstance(target, str):  # a libc import through the GOT
+                    self.p.stats["inlined " + target] += 1
+                    cached = f"if ({r(m)} == IMP[IMP_{target}]) {{ C_{target} }} else " + cached
+                elif target in self.p.helpers:  # a libgcc helper through the GOT
+                    self.p.stats["inlined " + self.p.helpers[target]] += 1
+                    cached = f"if ({r(m)} == {self.B(target)}) {{ H_{self.p.helpers[target][2:]} }} else " + cached
+                elif target is not None:  # one of the library's functions through the GOT
+                    self.p.stats["direct GOT calls"] += 1
+                    cached = (f"if ({r(m)} == {self.B(target)}) {{ u64 t_ = CALLF({self.p.index[target]}, {self.B(target)}, {ret});"
+                              f" r0 = (u32)t_; r1 = (u32)(t_ >> 32); }} else " + cached)
+                return 2, [cached, f"lr = {ret};"], True, []
             return 2, self.jump_reg(r(m)), False, []
 
         if top5 == 9:  # ldr literal

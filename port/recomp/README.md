@@ -27,9 +27,11 @@ python3 build.py path/to/com.trendy-7.6.apk --recompile   # needs the Android ND
   and so is the saved return address when the analysis accounts for every stack read that could
   see it: the epilogue then returns directly.
 - Calls: direct `bl` goes through `rc::T[i]`. Calls through a GOT slot that holds one of the
-  library's functions call it directly, guarded by a check that the slot still holds it; other
-  calls through the GOT and function pointers use `rc::call_addr`, which finds the translation or
-  falls back to the JIT or an import's handler.
+  library's functions call it directly, guarded by a check that the slot still holds it; calls
+  through the slot of `memcpy`, `memmove`, `memset`, `memcmp`, `malloc` or `free` run the host
+  function in place, guarded the same way against the loader's thunk for it. Other calls through
+  the GOT and function pointers use a per-site cache of the translation, or reach an import's
+  handler straight from the thunk's address, or fall back to the JIT.
 - The libgcc soft-float, comparison and division helpers are replaced at each call site by the
   native operation, with libgcc's results (saturating conversions, NaN to 0, division by zero to 0).
 - ARM code: only the C++ `this`-adjusting thunks are translated. The rest is libgcc's C++
