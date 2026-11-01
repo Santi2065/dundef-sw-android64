@@ -361,6 +361,7 @@ class Thumb:
         while work:
             a = work.pop()
             after_call = False
+            near_call = 0  # straight-line instructions since a call, while it is still that call's
             while a not in self.code:
                 if len(self.code) > self.MAX_INSNS:
                     raise Unsupported("too large")
@@ -372,8 +373,10 @@ class Thumb:
                     size, lines, fall, targets = self.insn(a)
                     if after_call and size == 4 and a + 2 in self.data:
                         raise Unsupported("literal pool")
-                except (Unsupported, KeyError):
-                    if not after_call:
+                except (Unsupported, KeyError) as ex:
+                    # an encoding that is not an instruction a few words after a call is data too,
+                    # when the first words happen to decode
+                    if not after_call and not (near_call and (isinstance(ex, KeyError) or str(ex).startswith("insn"))):
                         raise
                     # data after a call that never returns (appErrorf…): the original would
                     # run into it too
@@ -381,6 +384,7 @@ class Thumb:
                     size, lines, fall, targets = 2, [f"rc::bkpt({self.B(a)});"], False, []
                 # GCC pads with mov r8, r8 before a literal pool
                 after_call = (any("lr = " in l for l in lines) or after_call and self.elf.u16(a) == 0x46c0) and fall
+                near_call = 3 if after_call else near_call - 1 if near_call and fall else 0
                 self.code[a] = (size, lines, fall)
                 self.succ[a] = targets
                 self.checksum_ranges.append((a, size))
