@@ -135,9 +135,11 @@ def patch_apk_sources(src):
           'android:configChanges="locale|keyboard|keyboardHidden|navigation|orientation|screenLayout'
           '|screenSize|smallestScreenSize|uiMode|density"', count=0)
     patch(manifest, r"<activity ", '<activity android:resizeableActivity="false" ')
+    # profileable: simpleperf can measure the game from adb on a phone without root
     patch(manifest, r"</application>",
           '<uses-library android:name="org.apache.http.legacy" android:required="false"/>'
-          '<meta-data android:name="android.max_aspect" android:value="2.4"/></application>')
+          '<meta-data android:name="android.max_aspect" android:value="2.4"/>'
+          '<profileable android:shell="true"/></application>')
 
     # game data: Trendy's servers are dead, NVIDIA's mirror only answers on HTTPS
     write(src / "assets" / "DownloadInfo.xml",
