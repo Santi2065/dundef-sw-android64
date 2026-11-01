@@ -167,3 +167,16 @@ inline u64 udiv64(u64 a, u64 b) { return b ? a / b : 0; }
 #define H_aeabi_ulcmp { u64 a_ = A64, b_ = B64; r0 = a_ < b_ ? 0xffffffffu : a_ > b_ ? 1u : 0u; }
 #define H_aeabi_idiv0 { r0 = 0; }
 #define H_aeabi_ldiv0 { r0 = 0; r1 = 0; }
+// libgcc's three-way compares: -1, 0 or 1, and `un` when either value is NaN
+#define CMP3(a, b, un) { auto a_ = (a); auto b_ = (b); r0 = a_ < b_ ? 0xffffffffu : a_ > b_ ? 1u : a_ == b_ ? 0u : u32(un); }
+#define H_cmpsf2 CMP3(F_(r0), F_(r1), 1)
+#define H_lesf2 CMP3(F_(r0), F_(r1), 1)
+#define H_gtsf2 CMP3(F_(r0), F_(r1), -1)
+#define H_cmpdf2 CMP3(D_(r0, r1), D_(r2, r3), 1)
+#define H_ledf2 CMP3(D_(r0, r1), D_(r2, r3), 1)
+#define H_gtdf2 CMP3(D_(r0, r1), D_(r2, r3), -1)
+// quotient, and the remainder through the pointer passed on the stack
+#define DIVMOD_HELPER(div) { u64 a_ = A64, b_ = B64, q_ = div(a_, b_), m_ = a_ - q_ * b_; u32 p_ = rc::LD32(sp); \
+    rc::ST32(p_, u32(m_)); rc::ST32(p_ + 4, u32(m_ >> 32)); SET64(q_); }
+#define H_gnu_ldivmod_helper DIVMOD_HELPER(rc::sdiv64)
+#define H_gnu_uldivmod_helper DIVMOD_HELPER(rc::udiv64)

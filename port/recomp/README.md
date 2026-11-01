@@ -16,15 +16,24 @@ python3 build.py path/to/com.trendy-7.6.apk --recompile   # needs the Android ND
   register allocation): other registers are callee-saved, so they are plain locals.
 - Registers are C locals and the flags four 0/1 locals; clang removes the flag work nobody reads.
   Memory is the identity-mapped guest arena, the stack is the guest stack.
-- Code is found by recursive descent from each symbol. GCC's far jumps (`bl` inside the function)
-  become gotos; data after calls that never return becomes a breakpoint.
-- Switch tables (GCC's Thumb-1 PIC form, `target = table + table[i]` with the table addressed off
-  the GOT base, often spilled to the stack) are found by a small dataflow analysis and become a C
-  `switch`. A switch-shaped jump it cannot resolve leaves the whole function to the JIT.
-- Calls: direct `bl` goes through `rc::T[i]`; calls through the GOT and function pointers use
-  `rc::call_addr`, which finds the translation or falls back to the JIT or an import's handler.
-- The libgcc soft-float and division helpers are replaced at each call site by the native
-  operation, with libgcc's results (saturating conversions, NaN to 0, division by zero to 0).
+- Code is found by recursive descent from each symbol. GCC's far jumps (`bl` inside the function,
+  including to the cold blocks GCC moves past the end of a static function) become gotos; the
+  literal pool after a call that never returns is data, and becomes a breakpoint.
+- A small dataflow analysis tracks constants, library addresses, stack addresses and spilled stack
+  slots. It finds switch tables (GCC's Thumb-1 PIC form, `target = table + table[i]` with the
+  table addressed off the GOT base, often spilled to the stack), which become a C `switch`; a
+  switch-shaped jump it cannot resolve leaves the whole function to the JIT.
+- The prologue's saves of the caller's r4-r11 are dropped (in a translation they are dead locals),
+  and so is the saved return address when the analysis accounts for every stack read that could
+  see it: the epilogue then returns directly.
+- Calls: direct `bl` goes through `rc::T[i]`. Calls through a GOT slot that holds one of the
+  library's functions call it directly, guarded by a check that the slot still holds it; other
+  calls through the GOT and function pointers use `rc::call_addr`, which finds the translation or
+  falls back to the JIT or an import's handler.
+- The libgcc soft-float, comparison and division helpers are replaced at each call site by the
+  native operation, with libgcc's results (saturating conversions, NaN to 0, division by zero to 0).
+- ARM code: only the C++ `this`-adjusting thunks are translated. The rest is libgcc's C++
+  exception unwinder, which the game never runs (it has no `throw`).
 
 ## At run time (`port/src/recomp.cpp`)
 

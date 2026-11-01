@@ -17,21 +17,24 @@ Not planned:
 ## Phase 1: static recompilation (performance) — working, experimental
 
 `build.py --recompile` translates the game's ARM code to C++ on the user's machine and compiles
-it into the loader (see `port/recomp/README.md`). State on 2026-10-29, Android emulator:
+it into the loader (see `port/recomp/README.md`). State on 2026-11-01:
 
-- 48,885 of 49,124 functions (99.5%) run as native code; the rest stay in the JIT.
-- Menus, the tavern and The Deeper Well run correctly at 60 fps.
-- Same scene at the same 60 fps: the game's two busiest threads use 35% of a core instead of
-  71% with the JIT (half the CPU).
+- 49,025 of 49,118 functions (99.8%) run as native code. What stays in the JIT: libgcc's C++
+  exception unwinder (the game never throws), UGameViewportClient::Exec (two switch tables share
+  one stack slot) and a few dozen functions with instructions the translator does not handle.
+- Function prologues no longer store the caller's registers or the return address (211k store
+  instructions gone from the code), and calls through the GOT to the game's own functions are direct.
+- Emulator: menus, the tavern and The Deeper Well run correctly at 60 fps; the game's two busiest
+  threads use 35-38% of a core instead of 71% with the JIT.
 - OnePlus Pad 3 (arm64): runs well and the device stays cool.
 
 Next:
 
 1. Longer play sessions and full waves of combat on more devices.
-2. Drop the callee-saved register saves/restores the translation still copies to the guest
-   stack (pure overhead now that registers are C locals).
-3. Direct calls for GOT slots that hold the library's own functions (today: a per-site cache).
-4. Resolve the 4 remaining switch tables; translate the 107 ARM functions that are not C++ thunks.
+2. Calls into the loader's imports (GL, libc): about 1.15 million per second in the tavern, each
+   through two hash lookups and a generic thunk dispatch. A per-site cache of the handler would
+   cut most of that.
+3. A profile on a phone (simpleperf) to find what else is worth translating differently.
 
 ## Phase 2: graphics
 

@@ -75,8 +75,8 @@ class Elf:
             if info & 0xf != 2 or shndx == 0:  # defined STT_FUNC
                 continue
             defined[i] = value
-            s = self.data[self.off(strtab + name):]
-            self.symbols.append((value, size, s[:s.index(b"\0")].decode()))
+            o = self.off(strtab + name)
+            self.symbols.append((value, size, self.data[o:self.data.index(b"\0", o)].decode()))
         # GOT slots whose run-time value is known: functions of this library
         self.slot_targets = {}
         for start, size in ((tags.get(17), tags.get(18)), (tags.get(23), tags.get(2))):
@@ -114,6 +114,8 @@ HELPERS = {
     "__aeabi_idiv", "__aeabi_uidiv", "__aeabi_idivmod", "__aeabi_uidivmod",
     "__aeabi_ldivmod", "__aeabi_uldivmod", "__aeabi_lmul", "__aeabi_ulcmp",
     "__aeabi_idiv0", "__aeabi_ldiv0", "__muldi3", "__divdi3", "__udivdi3",
+    "__cmpsf2", "__lesf2", "__gtsf2", "__cmpdf2", "__ledf2", "__gtdf2",
+    "__gnu_ldivmod_helper", "__gnu_uldivmod_helper",
 }
 # aliases at the same address resolve to the __aeabi name
 ALIASES = {"__divsi3": "__aeabi_idiv", "__udivsi3": "__aeabi_uidiv", "__addsf3": "__aeabi_fadd",
@@ -124,7 +126,9 @@ ALIASES = {"__divsi3": "__aeabi_idiv", "__udivsi3": "__aeabi_uidiv", "__addsf3":
            "__truncdfsf2": "__aeabi_d2f", "__floatsisf": "__aeabi_i2f", "__floatunsisf": "__aeabi_ui2f",
            "__floatsidf": "__aeabi_i2d", "__floatunsidf": "__aeabi_ui2d", "__floatdisf": "__aeabi_l2f",
            "__floatundisf": "__aeabi_ul2f", "__floatdidf": "__aeabi_l2d", "__floatundidf": "__aeabi_ul2d",
-           "__div0": "__aeabi_idiv0"}
+           "__div0": "__aeabi_idiv0", "__eqsf2": "__cmpsf2", "__nesf2": "__cmpsf2", "__ltsf2": "__lesf2",
+           "__gesf2": "__gtsf2", "__eqdf2": "__cmpdf2", "__nedf2": "__cmpdf2", "__ltdf2": "__ledf2",
+           "__gedf2": "__gtdf2"}
 
 
 class Unsupported(Exception):
@@ -180,16 +184,21 @@ class Thumb:
     def __init__(self, prog, entry):
         self.p, self.elf, self.entry = prog, prog.elf, entry & ~1
         self.end = self.entry + prog.sizes.get(entry, 0)  # bl inside [entry, end) is a far jump
+        self.far = set()  # bl targets that are this function's own code (static functions have no size)
         # switch targets must lie in [entry, table_end): the symbol, or up to the next known entry
         self.table_end = self.end if self.end > self.entry else prog.next_entry(self.entry)
         self.code = {}  # address -> (size, [C lines], fallthrough)
         self.succ = {}  # address -> branch targets inside this function
         self.tables = {}  # address of a mov pc/bx -> (register, switch targets)
-        self.got_calls = {}  # address of a blx -> libgcc helper it calls through the GOT
+        self.got_calls = {}  # address of a blx -> helper or function of the library it calls through the GOT
+        self.skip = {}  # address of a push -> registers it need not store (see plan_frame)
+        self.from_lr = {}  # address of a load -> registers that get lr_in instead of a saved lr
         self.states = {}
         self.labels = set()
         self.calls = set()  # Thumb entries this function calls directly
         self.checksum_ranges = []  # (address, length) of every byte the translation depends on
+        self.lits = set()  # halfwords of the literal words this function loads (data, not code)
+        self.data = set()  # literal halfwords that decoding ran into right after a call
 
     def read16(self, a):
         if not self.elf.is_code(a):
@@ -198,6 +207,7 @@ class Thumb:
 
     def lit(self, a):
         self.checksum_ranges.append((a, 4))
+        self.lits.update((a, a + 2))
         return self.elf.u32(a)
 
     def B(self, a):
@@ -222,14 +232,63 @@ class Thumb:
         self.calls.clear()
         self.checksum_ranges.clear()
         self.succ.clear()
+        self.lits.clear()
         self.decode()
 
+    def far_jump(self, t):
+        """bl to t is GCC's far jump: t is this function's own code, not another function."""
+        return t != self.entry and (t | 1) not in self.p.entries and (self.entry < t < self.end or t in self.far)
+
+    def jumps_back(self, t):
+        """t starts one of this function's out-of-line blocks: no prologue, and within a few
+        instructions it jumps (b or a far-jump bl) back into the code decoded so far."""
+        a = t
+        if self.elf.u16(a) & 0xff00 == 0xb500:  # push {..., lr}: a function
+            return False
+        for _ in range(48):
+            if not self.elf.is_code(a):
+                return False
+            i = self.elf.u16(a)
+            if i >> 11 == 0x1e and self.elf.u16(a + 2) >> 11 == 0x1f:
+                d = a + 4 + (sext(i & 0x7ff, 11) << 12) + ((self.elf.u16(a + 2) & 0x7ff) << 1)
+                if d in self.code and d != self.entry:
+                    return True
+                a += 4
+                continue
+            if i >> 11 == 0x1c:  # b
+                return a + 4 + sext(i & 0x7ff, 11) * 2 in self.code
+            if i & 0xff00 == 0xbd00 or i & 0xff80 == 0x4700 or i >> 8 == 0xbe:  # pop pc, bx, bkpt
+                return False
+            a += 2
+        return False
+
+    def find_far_jumps(self):
+        # a static function has no symbol size: a bl into code already decoded as part of it, or
+        # into an out-of-line block of it (GCC moves cold code past the end and far-jumps to it)
+        while self.end == self.entry:
+            far = set()
+            for a, (size, _l, _f) in self.code.items():
+                if size == 4 and self.elf.u16(a + 2) >> 11 == 0x1f:
+                    i, lo = self.elf.u16(a), self.elf.u16(a + 2)
+                    t = a + 4 + (sext(i & 0x7ff, 11) << 12) + ((lo & 0x7ff) << 1)
+                    if t == self.entry or (t | 1) in self.p.entries or self.far_jump(t):
+                        continue
+                    if t in self.code or t > self.entry and self.jumps_back(t):
+                        far.add(t)
+            if not far:
+                return
+            self.far |= far
+            self.redecode()
+
     def run(self):
-        self.tables, self.got_calls = {}, {}
+        self.tables, self.got_calls, self.skip, self.from_lr = {}, {}, {}, {}
         self.decode()
+        self.find_far_jumps()
         while self.find_tables():
             self.redecode()
-        # calls through GOT slots that hold a libgcc helper: the helper becomes inline code
+            self.find_far_jumps()
+        # calls through GOT slots that hold a libgcc helper (it becomes inline code) or one of the
+        # library's functions (called directly), when the slot still holds it at run time
         for a, st in self.states.items():
             i = self.elf.u16(a)
             if i & 0xff87 != 0x4780:  # blx rm
@@ -237,9 +296,10 @@ class Thumb:
             v = st[(i >> 3) & 15]
             if v and v[0] == "M":
                 target = self.elf.slot_targets.get(v[1])
-                if target in self.p.helpers:
+                if target in self.p.helpers or target in self.p.index:
                     self.got_calls[a] = target
-        if self.got_calls:
+        self.plan_frame()
+        if self.got_calls or self.skip:
             self.redecode()
         # a switch-shaped jump the analysis could not resolve (target = loaded word + register):
         # leave the whole function to the JIT
@@ -260,6 +320,24 @@ class Thumb:
         return self
 
     def decode(self):
+        # a call that never returns is followed by its literal pool, which can decode as valid
+        # Thumb (a stray bl would become a bogus function): a literal reached right after a call
+        # is data. Literals found later mean decoding again.
+        for _ in range(6):
+            self.decode_once()
+            data = {x for a in self.after_call for x in (a, a + 2) if x in self.lits}
+            if data <= self.data:
+                return
+            self.data |= data
+            self.redecode_keep()
+        raise Unsupported("literal pool loop")
+
+    def redecode_keep(self):
+        for c in (self.code, self.labels, self.calls, self.checksum_ranges, self.succ, self.lits):
+            c.clear()
+
+    def decode_once(self):
+        self.after_call = set()  # addresses reached by falling through a call
         work = [self.entry]
         while work:
             a = work.pop()
@@ -267,8 +345,14 @@ class Thumb:
             while a not in self.code:
                 if len(self.code) > self.MAX_INSNS:
                     raise Unsupported("too large")
+                if after_call:
+                    self.after_call.add(a)
                 try:
+                    if after_call and a in self.data:
+                        raise Unsupported("literal pool")
                     size, lines, fall, targets = self.insn(a)
+                    if after_call and size == 4 and a + 2 in self.data:
+                        raise Unsupported("literal pool")
                 except (Unsupported, KeyError):
                     if not after_call:
                         raise
@@ -276,7 +360,8 @@ class Thumb:
                     # run into it too
                     self.p.stats["data after a call"] += 1
                     size, lines, fall, targets = 2, [f"rc::bkpt({self.B(a)});"], False, []
-                after_call = any("lr = " in l for l in lines) and fall
+                # GCC pads with mov r8, r8 before a literal pool
+                after_call = (any("lr = " in l for l in lines) or after_call and self.elf.u16(a) == 0x46c0) and fall
                 self.code[a] = (size, lines, fall)
                 self.succ[a] = targets
                 self.checksum_ranges.append((a, size))
@@ -325,9 +410,16 @@ class Thumb:
     # function finds the table and, from the cmp guarding the branch into it, its length.
     #   values: ("C", c) constant, ("B", t) library offset t, ("I", n, scale) index <= n times
     #   scale, ("BI", t, n) t + index*4, ("TL", t, n) a word loaded from table t, ("JT", t, n)
-    #   a target computed from table t; None = unknown.
+    #   a target computed from table t, ("S", o) the stack address entry sp + o, ("CS", n) the
+    #   caller's rn (r4-r11), ("LR",) the return address this function was entered with, U a value read
+    #   from a slot never stored on that path (garbage the program never uses: any value from
+    #   another path wins over it); None = unknown.
+    U = ("U",)
+
     @staticmethod
     def add_values(x, y):
+        if x == Thumb.U or y == Thumb.U:
+            return Thumb.U
         if not x or not y:
             return None
         k = {x[0], y[0]}
@@ -335,6 +427,9 @@ class Thumb:
             return ("C", (x[1] + y[1]) & 0xffffffff)
         if k == {"B", "C"}:
             return ("B", (x[1] + y[1]) & 0xffffffff)
+        if k == {"S", "C"}:
+            s, c = (x, y) if x[0] == "S" else (y, x)
+            return ("S", s[1] + sext(c[1], 32))
         if k == {"B", "I"}:
             b, i = (x, y) if x[0] == "B" else (y, x)
             return ("BI", b[1], i[1]) if i[2] == 4 else None
@@ -346,7 +441,8 @@ class Thumb:
     def transfer(self, a, st, edge_to=None):
         """Abstract effect of the instruction at a on state st, for the edge to edge_to.
         st: registers r0-r15, the last cmp (reg, imm), the sp offset from the entry (None when
-        unknown) and the values stored in stack slots (GCC spills the GOT base in Thumb-1)."""
+        unknown) and the values stored in stack slots (GCC spills the GOT base in Thumb-1). A slot
+        missing from the dict was never stored on that path; "?" marks a store to an unknown slot."""
         i = self.elf.u16(a)
         st = list(st)
         st[18] = dict(st[18])
@@ -355,16 +451,33 @@ class Thumb:
         def slot_set(off, v):
             if sp is not None:
                 st[18][sp + off] = v
+            else:
+                st[18] = dict.fromkeys(st[18]) | {"?": True}
 
         def slot_get(off):
-            return st[18].get(sp + off) if sp is not None else None
+            if sp is None:
+                return None
+            return st[18].get(sp + off, None if "?" in st[18] else self.U)
+
+        def stack_store(addr, v, word=True):  # through a register holding ("S", o)
+            if addr and addr[0] == "S":
+                st[18][addr[1] & ~3] = v if word and not addr[1] & 3 else None
+
+        def stack_load(addr):
+            if addr == self.U:
+                return self.U
+            if not addr or addr[0] != "S":
+                return None
+            return st[18].get(addr[1], None if "?" in st[18] else self.U)
         top5 = i >> 11
         rd, rs = i & 7, (i >> 3) & 7
         val = lambda n: ("B", a + 4) if n == 15 else st[n]
         if top5 < 3:
             n = (i >> 6) & 31
             v = st[rs]
-            if top5 == 0 and v and v[0] == "I":
+            if v == self.U:
+                st[rd] = v
+            elif top5 == 0 and v and v[0] == "I":
                 st[rd] = ("I", v[1], v[2] << n)
             elif top5 == 0 and v and v[0] == "C":
                 st[rd] = ("C", (v[1] << n) & 0xffffffff)
@@ -396,40 +509,52 @@ class Thumb:
             d = ((i >> 7) & 1) << 3 | rd
             if op == 0 and d != 15:
                 st[d] = self.add_values(val(d), val(m)) if 13 not in (d, m) else None
-                if d == 13:
-                    st[17] = None
+                if m == 13 and d != 13:  # add rd, sp
+                    st[d] = self.add_values(val(d), ("S", sp)) if sp is not None else None
+                if d == 13:  # add sp, rm: frames over 508 bytes, rm a constant from the pool
+                    c = val(m)
+                    st[17] = sp + sext(c[1], 32) if sp is not None and c and c[0] == "C" else None
             elif op == 1 and val(m) and val(m)[0] == "C":
                 st[16] = (d, val(m)[1])
             elif op == 2 and d != 15:
-                st[d] = val(m) if m != 13 else None
-                if d == 13:
-                    st[17] = None
+                st[d] = val(m) if m != 13 else ("S", sp) if sp is not None else None
+                if d == 13:  # mov sp, rm: back from a frame pointer
+                    v = val(m)
+                    st[17] = v[1] if v and v[0] == "S" else None
             elif op == 3 and i & 0x80:
                 for n in (0, 1, 2, 3, 12, 14):
                     st[n] = None
         elif top5 == 9:
             st[(i >> 8) & 7] = ("C", self.lit(((a + 4) & ~3) + (i & 0xff) * 4))
         elif i >> 12 == 5:
-            if (i >> 9) & 7 == 4:  # ldr rd, [rb, ro]
-                addr = self.add_values(st[rs], st[(i >> 6) & 7])
+            op = (i >> 9) & 7
+            addr = self.add_values(st[rs], st[(i >> 6) & 7])
+            if op == 4:  # ldr rd, [rb, ro]
                 if addr and addr[0] == "BI":
                     st[rd] = ("TL", addr[1], addr[2])
                 else:
-                    st[rd] = ("M", addr[1]) if addr and addr[0] == "B" else None
-            elif (i >> 11) & 1 or (i >> 9) & 7 == 3:
+                    st[rd] = ("M", addr[1]) if addr and addr[0] == "B" else stack_load(addr)
+            elif op >= 3:
                 st[rd] = None
+            else:
+                stack_store(addr, st[rd], op == 0)
         elif i >> 13 == 3:
+            v, off, byte = st[rs], (i >> 6) & 31, (i >> 12) & 1
+            addr = self.add_values(v, ("C", off if byte else off * 4))
             if (i >> 11) & 1:
-                v, off = st[rs], (i >> 6) & 31
-                if v and v[0] == "BI" and not off and not (i >> 12) & 1:
+                if v and v[0] == "BI" and not off and not byte:
                     st[rd] = ("TL", v[1], v[2])
-                elif v and v[0] == "B" and not (i >> 12) & 1:
+                elif v and v[0] == "B" and not byte:
                     st[rd] = ("M", (v[1] + off * 4) & 0xffffffff)
                 else:
-                    st[rd] = None
+                    st[rd] = None if byte else stack_load(addr)
+            else:
+                stack_store(addr, st[rd], not byte)
         elif i >> 12 == 8:
             if i & 0x800:
                 st[rd] = None
+            else:
+                stack_store(self.add_values(st[rs], ("C", ((i >> 6) & 31) * 2)), None, False)
         elif i >> 12 == 9:  # sp-relative str/ldr
             d, off = (i >> 8) & 7, (i & 0xff) * 4
             if i & 0x800:
@@ -437,8 +562,11 @@ class Thumb:
             else:
                 slot_set(off, st[d])
         elif i >> 12 == 10:
-            d = (i >> 8) & 7
-            st[d] = None if i & 0x800 else ("B", ((a + 4) & ~3) + (i & 0xff) * 4)
+            d, imm = (i >> 8) & 7, (i & 0xff) * 4
+            if i & 0x800:  # add rd, sp, #imm
+                st[d] = ("S", sp + imm) if sp is not None else None
+            else:
+                st[d] = ("B", ((a + 4) & ~3) + imm)
         elif i >> 8 == 0xb0:  # add/sub sp
             if sp is not None:
                 st[17] = sp - (i & 0x7f) * 4 if i & 0x80 else sp + (i & 0x7f) * 4
@@ -457,10 +585,16 @@ class Thumb:
                 for k, n in enumerate(regs):
                     slot_set(4 * k, st[n])
         elif i >> 12 == 12:
-            for n in range(8):
-                if i >> n & 1:
-                    st[n] = None
-            st[(i >> 8) & 7] = None
+            base = st[(i >> 8) & 7]
+            regs = [n for n in range(8) if i >> n & 1]
+            for k, n in enumerate(regs):
+                addr = self.add_values(base, ("C", 4 * k))
+                if i & 0x800:
+                    st[n] = stack_load(addr)
+                else:
+                    stack_store(addr, st[n])
+            if (i >> 8) & 7 not in regs or not i & 0x800:
+                st[(i >> 8) & 7] = self.add_values(base, ("C", 4 * len(regs)))
         elif i >> 12 == 13 and edge_to is not None and st[16]:
             cond = (i >> 8) & 15
             reg, n = st[16]
@@ -473,20 +607,123 @@ class Thumb:
         elif top5 == 0x1e:
             lo = self.elf.u16(a + 2)
             t = a + 4 + (sext(i & 0x7ff, 11) << 12) + ((lo & 0x7ff) << 1)
-            far_jump = lo >> 11 == 0x1f and self.entry < t < self.end and (t | 1) not in self.p.entries
-            for n in ((14,) if far_jump else (0, 1, 2, 3, 12, 14)):
+            for n in ((14,) if lo >> 11 == 0x1f and self.far_jump(t) else (0, 1, 2, 3, 12, 14)):
                 st[n] = None
         return st
 
+    def stack_reads(self, a, st):
+        """Stack memory the instruction at a reads: [(entry-relative offset, or None when the
+        dataflow lost sp, destination register, whole aligned word)]."""
+        i, sp = self.elf.u16(a), st[17]
+        rd, rs = i & 7, (i >> 3) & 7
+
+        def via(addr, d, word):
+            return [(addr[1], d, word)] if addr and addr[0] == "S" else []
+        if i & 0xf600 == 0xb400 and i & 0x800:  # pop
+            regs = [n for n in range(8) if i >> n & 1] + ([15] if i & 0x100 else [])
+            return [(sp + 4 * k if sp is not None else None, n, True) for k, n in enumerate(regs)]
+        if i >> 12 == 9 and i & 0x800:  # ldr rd, [sp, #imm]
+            return [(sp + (i & 0xff) * 4 if sp is not None else None, (i >> 8) & 7, True)]
+        if i >> 13 == 3 and i & 0x800:  # ldr/ldrb rd, [rs, #imm]
+            byte, off = (i >> 12) & 1, (i >> 6) & 31
+            return via(self.add_values(st[rs], ("C", off if byte else off * 4)), rd, not byte)
+        if i >> 12 == 8 and i & 0x800:  # ldrh
+            return via(self.add_values(st[rs], ("C", ((i >> 6) & 31) * 2)), rd, False)
+        if i >> 12 == 5 and (i >> 9) & 7 >= 3:  # loads with a register offset
+            return via(self.add_values(st[rs], st[(i >> 6) & 7]), rd, (i >> 9) & 7 == 4)
+        if i >> 12 == 12 and i & 0x800:  # ldmia
+            base = st[(i >> 8) & 7]
+            return [x for k, n in enumerate(n for n in range(8) if i >> n & 1)
+                    for x in via(self.add_values(base, ("C", 4 * k)), n, True)]
+        return []
+
+    def plan_frame(self):
+        """Pushes that need not store: in a translation the caller's r4-r11 are dead locals, and
+        the return address is lr_in. A saved lr is dropped only when the dataflow accounts for
+        every stack read that could see it; those reads become lr_in."""
+        cs, lr, lr_slots = {}, {}, set()
+        for a in self.code:
+            i, st = self.elf.u16(a), self.states.get(a)
+            if i & 0xf600 != 0xb400 or i & 0x800 or not st or st[17] is None:
+                continue
+            regs = [n for n in range(8) if i >> n & 1] + ([14] if i & 0x100 else [])
+            base = st[17] - 4 * len(regs)
+            for k, n in enumerate(regs):
+                if st[n] == ("LR",):
+                    lr.setdefault(a, set()).add(n)
+                    lr_slots.add(base + 4 * k)
+                elif st[n] and st[n][0] == "CS":
+                    cs.setdefault(a, set()).add(n)
+        from_lr, ok = {}, True
+        for a in self.code if lr_slots else ():
+            st = self.states.get(a)
+            if st is None:
+                ok = False
+                break
+            for slot, n, word in self.stack_reads(a, st):
+                if slot is None:
+                    ok = False
+                elif slot & ~3 in lr_slots:
+                    if word and not slot & 3 and st[18].get(slot) == ("LR",):
+                        from_lr.setdefault(a, set()).add(n)
+                    else:
+                        ok = False
+        if lr_slots and not ok:
+            self.p.stats["lr kept on the stack"] += 1
+        self.skip = {a: cs.get(a, set()) | (lr.get(a, set()) if ok else set()) for a in cs.keys() | lr.keys()}
+        self.from_lr = from_lr if ok else {}
+        self.p.stats["stack stores dropped"] += sum(map(len, self.skip.values()))
+
+    @staticmethod
+    def merge_slots(x, y):
+        # a slot stored on one path only was never stored on the other, where reading it would
+        # read garbage: keep the value (GCC sometimes initializes a spill on one path only)
+        taint = "?" in x or "?" in y
+        out = {}
+        for k in x.keys() | y.keys():
+            if k in x and k in y:
+                a, b = x[k], y[k]
+                out[k] = a if a == b else b if a == Thumb.U else a if b == Thumb.U else None
+            else:
+                out[k] = None if taint else x.get(k, y.get(k))
+        if taint:
+            out["?"] = True
+        return out
+
+    def table_jump(self, a, m, st):
+        """("JT", table, n) for a jump through rm, also when the index went through a spill:
+        ldr rT, [..]; add rm, rT, rB (rB = the table); mov pc, rm, bounded by the last cmp."""
+        v = st[m]
+        if v and v[0] == "JT":
+            return v
+        add, ld, prev = self.elf.u16(a - 2), self.elf.u16(a - 4), self.states.get(a - 2)
+        if not prev or not st[16] or a - 4 not in self.code:
+            return None
+        if add >> 9 == 0x0c and add & 7 == m:  # adds rd, rs, rn
+            ops = [((add >> 3) & 7, prev[(add >> 3) & 7]), ((add >> 6) & 7, prev[(add >> 6) & 7])]
+        elif add >> 8 == 0x44 and ((add >> 7) & 1) << 3 | (add & 7) == m and m < 13:  # add rd, rm
+            n2 = ((add >> 6) & 1) << 3 | ((add >> 3) & 7)
+            ops = [(m, prev[m]), (n2, prev[n2] if n2 < 13 else None)]
+        else:
+            return None
+        base = [r for r, x in ops if x and x[0] == "B"]
+        loaded = [r for r, x in ops if x is None or x == self.U]
+        if len(base) != 1 or len(loaded) != 1:
+            return None
+        if not (ld >> 11 == 0x0d or ld >> 9 == 0x2c) or ld & 7 != loaded[0]:  # ldr rT, [rb, #k] / [rb, ro]
+            return None
+        return ("JT", prev[base[0]][1], st[16][1])
+
     def find_tables(self):
         """Dataflow over the decoded code; returns True if it found a new switch table."""
-        state = {self.entry: [None] * 17 + [0, {}]}
+        regs = [None] * 4 + [("CS", n) for n in range(4, 12)] + [None, None, ("LR",), None]
+        state = {self.entry: regs + [None, 0, {}]}
         work = [self.entry]
         visits = Counter()
         while work:
             a = work.pop()
             visits[a] += 1
-            if visits[a] > 20:
+            if visits[a] > 200:  # each value changes a few times at most (U, then known, then None)
                 continue
             size, _lines, fall = self.code[a]
             succ = list(self.succ.get(a, []))
@@ -500,8 +737,9 @@ class Thumb:
                 if old is None:
                     new = out
                 else:
-                    new = [x if x == y else None for x, y in zip(old[:18], out[:18])]
-                    new.append({k: v for k, v in old[18].items() if out[18].get(k) == v})
+                    new = [x if x == y else y if x == self.U else x if y == self.U else None
+                           for x, y in zip(old[:18], out[:18])]
+                    new.append(self.merge_slots(old[18], out[18]))
                 if new != old:
                     state[t] = new
                     work.append(t)
@@ -514,8 +752,8 @@ class Thumb:
             m = ((i >> 6) & 1) << 3 | ((i >> 3) & 7)
             if (i >> 8) & 3 == 2 and ((i >> 7) & 1) << 3 | (i & 7) != 15:
                 continue
-            v = st[m] if m != 15 else None
-            if not v or v[0] != "JT" or v[2] > 2048:
+            v = self.table_jump(a, m, st) if m != 15 else None
+            if not v or v[2] > 2048:
                 continue
             table, n = v[1], v[2]
             hi = self.table_end
@@ -594,6 +832,14 @@ class Thumb:
                 if d == 15:
                     return 2, self.jump_reg(r(m)), False, []
                 return 2, [f"{REG[d]} = {r(m)};"], True, []
+            if i & 0x80 and a in self.got_calls and self.got_calls[a] not in self.p.helpers:
+                ret = self.B((a + 2) | 1)  # one of the library's functions through the GOT
+                target = self.got_calls[a]
+                self.p.stats["direct GOT calls"] += 1
+                return 2, [f"if ({r(m)} == {self.B(target)}) {{ u64 t_ = CALLF({self.p.index[target]}, {self.B(target)}, {ret});"
+                           f" r0 = (u32)t_; r1 = (u32)(t_ >> 32); }} else "
+                           f"{{ static std::atomic<u64> c_{{0}}; u64 v_ = rc::call_cached(c_, {r(m)}, r0, r1, r2, r3, sp, {ret});"
+                           f" r0 = (u32)v_; r1 = (u32)(v_ >> 32); }}", f"lr = {ret};"], True, []
             if i & 0x80 and a in self.got_calls:  # a libgcc helper through the GOT
                 ret = self.B((a + 2) | 1)
                 target = self.got_calls[a]
@@ -616,6 +862,8 @@ class Thumb:
             ro = REG[(i >> 6) & 7]
             addr = f"{REG[rs]} + {ro}"
             op = (i >> 9) & 7
+            if self.from_lr.get(a):
+                return 2, [f"{REG[rd]} = lr_in;"], True, []
             line = [f"ST32({addr}, {REG[rd]});", f"ST16({addr}, {REG[rd]});", f"ST8({addr}, {REG[rd]});",
                     f"{REG[rd]} = (u32)(s32)(int8_t)LD8({addr});", f"{REG[rd]} = LD32({addr});",
                     f"{REG[rd]} = LD16({addr});", f"{REG[rd]} = LD8({addr});",
@@ -626,6 +874,8 @@ class Thumb:
             byte, load, off = (i >> 12) & 1, (i >> 11) & 1, (i >> 6) & 31
             addr = f"{REG[rs]} + {off if byte else off * 4}u"
             if load:
+                if self.from_lr.get(a):
+                    return 2, [f"{REG[rd]} = lr_in;"], True, []
                 return 2, [f"{REG[rd]} = {'LD8' if byte else 'LD32'}({addr});"], True, []
             return 2, [f"{'ST8' if byte else 'ST32'}({addr}, {REG[rd]});"], True, []
 
@@ -637,6 +887,8 @@ class Thumb:
 
         if i >> 12 == 9:  # sp-relative
             d, addr = REG[(i >> 8) & 7], f"sp + {(i & 0xff) * 4}u"
+            if self.from_lr.get(a):
+                return 2, [f"{d} = lr_in;"], True, []
             return 2, [f"{d} = LD32({addr});" if i & 0x800 else f"ST32({addr}, {d});"], True, []
 
         if i >> 12 == 10:  # add rd, pc/sp, imm
@@ -656,15 +908,18 @@ class Thumb:
             regs = [n for n in range(8) if i >> n & 1]
             if i & 0x800:  # pop
                 extra = 15 if i & 0x100 else None
-                lines = [f"{REG[n]} = LD32(sp + {4 * k}u);" for k, n in enumerate(regs)]
+                lr = self.from_lr.get(a, ())
+                lines = [f"{REG[n]} = {'lr_in' if n in lr else f'LD32(sp + {4 * k}u)'};" for k, n in enumerate(regs)]
                 total = len(regs) + (extra is not None)
                 if extra is None:
                     return 2, lines + [f"sp += {4 * total}u;"], True, []
+                if 15 in lr:
+                    return 2, lines + ["return RET;"], False, []
                 return 2, lines + [f"{{ u32 t_ = LD32(sp + {4 * len(regs)}u); sp += {4 * total}u; JUMP(t_); }}"], False, []
             if i & 0x100:
                 regs.append(14)
-            n = len(regs)
-            lines = [f"sp -= {4 * n}u;"] + [f"ST32(sp + {4 * k}u, {REG[r_]});" for k, r_ in enumerate(regs)]
+            n, skip = len(regs), self.skip.get(a, ())
+            lines = [f"sp -= {4 * n}u;"] + [f"ST32(sp + {4 * k}u, {REG[r_]});" for k, r_ in enumerate(regs) if r_ not in skip]
             return 2, lines, True, []
 
         if i >> 12 == 12:  # stmia/ldmia
@@ -673,7 +928,9 @@ class Thumb:
             if not regs:
                 raise Unsupported("empty ldm/stm")
             if i & 0x800:
-                lines = [f"{{ u32 a_ = {b};"] + [f"{REG[n]} = LD32(a_ + {4 * k}u);" for k, n in enumerate(regs)]
+                lr = self.from_lr.get(a, ())
+                lines = [f"{{ u32 a_ = {b};"] + [f"{REG[n]} = {'lr_in' if n in lr else f'LD32(a_ + {4 * k}u)'};"
+                                               for k, n in enumerate(regs)]
                 if base not in regs:
                     lines.append(f"{b} = a_ + {4 * len(regs)}u;")
                 return 2, lines + ["}"], True, []
@@ -704,7 +961,7 @@ class Thumb:
             if lo >> 11 == 0x1d:  # blx to ARM
                 t &= ~3
                 return 4, self.call(t, ret), True, []
-            if self.entry < t < self.end and (t | 1) not in self.p.entries:
+            if self.far_jump(t):
                 # bl to a label of this function: GCC's far jump, which clobbers lr
                 self.p.stats["bl as far jump"] += 1
                 return 4, [f"lr = {self.B(ret | 1)};", self.goto(t)], False, [t]
@@ -750,10 +1007,14 @@ def translate_arm_thunk(prog, entry):
     w = [elf.u32(entry + 4 * k) for k in range(8)]
     if w[0] & 0xfffff000 != 0xe59fc000 or w[1] != 0xe08fc00c:
         raise Unsupported("arm")
-    k, adj, n = w[0] & 0xfff, 0, 2
-    while w[n] & 0xfffff000 in (0xe2400000, 0xe2800000):  # sub/add r0, r0, #imm
+    k, adj, n, reg = w[0] & 0xfff, 0, 2, 0
+    # sub/add rN, rN, #imm: `this` is r0, or r1 when the method returns a struct through r0
+    while w[n] & 0xfff00000 in (0xe2400000, 0xe2800000) and (w[n] >> 16) & 15 == (w[n] >> 12) & 15 < 4:
+        if n > 2 and (w[n] >> 16) & 15 != reg:
+            break
+        reg = (w[n] >> 16) & 15
         imm = arm_imm(w[n])
-        adj += -imm if w[n] & 0xfffff000 == 0xe2400000 else imm
+        adj += -imm if w[n] & 0xfff00000 == 0xe2400000 else imm
         n += 1
     if w[n] != 0xe12fff1c:
         raise Unsupported("arm")
@@ -765,7 +1026,7 @@ def translate_arm_thunk(prog, entry):
     adj &= 0xffffffff
     t = Thumb(prog, entry)  # for call_expr only
     body = (f"u64 {prog.fn_name(entry)}(u32 r0, u32 r1, u32 r2, u32 r3, u32 sp, u32 lr) {{\n"
-            f"  r0 += 0x{adj:x}u;\n  return {t.call_expr(target, 'lr')};\n}}\n")
+            f"  r{reg} += 0x{adj:x}u;\n  return {t.call_expr(target, 'lr')};\n}}\n")
     return body, calls, [(entry, 4 * (n + 1)), (entry + 8 + k, 4)]
 
 

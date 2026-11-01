@@ -63,9 +63,10 @@ u32 fnv(u32 base, u32 entry) {
 // value it lost track of, a function pointer). Helpers that answer in the flags (__aeabi_cfcmp*)
 // or in r2:r3 (__aeabi_*ldivmod) cannot be expressed this way and stay in the JIT.
 #define HELPER(name)                                                               \
-    u64 native_##name(u32 r0, u32 r1, u32 r2, u32 r3, u32, u32) {                  \
+    u64 native_##name(u32 r0, u32 r1, u32 r2, u32 r3, u32 sp, u32) {               \
         (void)r2;                                                                  \
         (void)r3;                                                                  \
+        (void)sp;                                                                  \
         H_##name return u64(r0) | u64(r1) << 32;                                   \
     }
 #define HELPERS(X)                                                                                 \
@@ -75,7 +76,8 @@ u32 fnv(u32 base, u32 entry) {
     X(aeabi_dsub) X(aeabi_drsub) X(aeabi_dmul) X(aeabi_ddiv) X(aeabi_dcmpeq) X(aeabi_dcmplt)        \
     X(aeabi_dcmple) X(aeabi_dcmpge) X(aeabi_dcmpgt) X(aeabi_d2iz) X(aeabi_d2uiz) X(aeabi_d2f)       \
     X(aeabi_i2d) X(aeabi_ui2d) X(aeabi_l2d) X(aeabi_ul2d) X(aeabi_idiv) X(aeabi_uidiv)              \
-    X(aeabi_idivmod) X(aeabi_uidivmod) X(aeabi_lmul) X(aeabi_ulcmp) X(muldi3) X(divdi3) X(udivdi3)
+    X(aeabi_idivmod) X(aeabi_uidivmod) X(aeabi_lmul) X(aeabi_ulcmp) X(muldi3) X(divdi3) X(udivdi3)          \
+    X(cmpsf2) X(lesf2) X(gtsf2) X(cmpdf2) X(ledf2) X(gtdf2) X(gnu_ldivmod_helper) X(gnu_uldivmod_helper)
 namespace {
 using namespace rc;
 HELPERS(HELPER)
