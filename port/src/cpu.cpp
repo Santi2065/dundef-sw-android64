@@ -32,11 +32,16 @@ struct Thunk {
     const char* name;
     bool reenters;  // may call back into the guest: must run outside Jit::Run
     bool hook;      // replaces a guest function in place: return straight to LR
+    RecompFn direct;
 };
 std::vector<Thunk> thunks;
 u32 thunk_area = 0, ret_stub = 0;
 std::mutex thunk_lock;
-std::unordered_map<std::string, Handler> imports;
+struct Import {
+    Handler h;
+    RecompFn direct;
+};
+std::unordered_map<std::string, Import> imports;
 std::unordered_map<std::string, u32> data_imports;
 
 void init_thunks() {
@@ -55,12 +60,12 @@ u32 next_id() {
 }
 }  // namespace
 
-u32 make_thunk(Handler h, const char* name, bool reenters) {
+u32 make_thunk(Handler h, const char* name, bool reenters, RecompFn direct) {
     std::lock_guard lk(thunk_lock);
     init_thunks();
     u32 id = next_id();
     if (id >= kMaxThunks) fatal("out of thunks");
-    thunks.push_back({h, name ? strdup(name) : "?", reenters, false});
+    thunks.push_back({h, name ? strdup(name) : "?", reenters, false, direct});
     u32 a = thunk_area + id * 8;
     mem::wr32(a, 0xEF000000 | id);  // svc #id
     mem::wr32(a + 4, 0xE12FFF1E);    // bx lr
@@ -81,13 +86,22 @@ void hook_guest(u32 addr, Handler h, const char* name) {
     mem::wr32(addr, 0xEF000000 | id);  // svc #id
 }
 
-void register_import(const char* name, Handler h) { imports[name] = h; }
+void register_import(const char* name, Handler h, RecompFn direct) { imports[name] = {h, direct}; }
 void register_data(const char* name, u32 a) { data_imports[name] = a; }
 
 u32 import_address(const char* name) {
     if (auto it = data_imports.find(name); it != data_imports.end()) return it->second;
-    if (auto it = imports.find(name); it != imports.end()) return make_thunk(it->second, name, !strcmp(name, "qsort"));
+    if (auto it = imports.find(name); it != imports.end())
+        return make_thunk(it->second.h, name, !strcmp(name, "qsort"), it->second.direct);
     return 0;
+}
+
+std::vector<std::pair<u32, RecompFn>> direct_imports() {
+    std::lock_guard lk(thunk_lock);
+    std::vector<std::pair<u32, RecompFn>> v;
+    for (u32 id = 0; id < thunks.size(); id++)
+        if (thunks[id].direct) v.push_back({thunk_area + id * 8, thunks[id].direct});
+    return v;
 }
 
 u32 import_thunk(const char* name) {

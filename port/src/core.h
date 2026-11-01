@@ -5,11 +5,14 @@
 #include <android/log.h>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <tuple>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 using u8 = uint8_t;
 using u16 = uint16_t;
@@ -63,9 +66,12 @@ struct Ctx {
     void ret64(u64 v) { r[0] = static_cast<u32>(v); r[1] = static_cast<u32>(v >> 32); }
 };
 using Handler = void (*)(Ctx&);
+using RecompFn = u64 (*)(u32 r0, u32 r1, u32 r2, u32 r3, u32 sp, u32 lr);  // returns r1:r0
 
-u32 make_thunk(Handler h, const char* name, bool reenters = false);  // guest address of an "svc #n; bx lr" stub
-void register_import(const char* name, Handler h);
+// guest address of an "svc #n; bx lr" stub; direct: the same function for recompiled code
+u32 make_thunk(Handler h, const char* name, bool reenters = false, RecompFn direct = nullptr);
+void register_import(const char* name, Handler h, RecompFn direct = nullptr);
+std::vector<std::pair<u32, RecompFn>> direct_imports();  // thunk address -> direct entry
 void hook_guest(u32 addr, Handler h, const char* name);
 u32 import_address(const char* name);  // 0 if nobody provides it
 u32 import_thunk(const char* name);    // the thunk import_address already made for it, or 0
@@ -78,7 +84,6 @@ u64 call_guest_exact(u32 fn, u32 r0, u32 r1, u32 r2, u32 r3, u32 sp);  // JIT, w
 // runs an import's handler and returns true, if addr is a thunk
 bool call_import(u32 addr, u32 r0, u32 r1, u32 r2, u32 r3, u32 sp, u32 lr, u64& ret);
 u32& guest_sp_hint();  // lowest guest sp in use by recompiled frames that called out (0 = none)
-using RecompFn = u64 (*)(u32, u32, u32, u32, u32, u32);
 RecompFn recomp_lookup(u32 addr);
 void init_recomp(const GuestLib& lib);
 void log_recomp_top();  // debug.ddport.profile: hottest calls from native code into the JIT
@@ -86,7 +91,7 @@ inline u64 call_guest(u32 fn, std::initializer_list<u32> args) { return call_gue
 u32 guest_errno_addr();  // per-thread errno slot in guest memory
 u32 guest_thread_id();   // 32-bit id the guest sees as pthread_t
 void invalidate_guest_code(u32 addr, u32 len);  // after patching code this thread may have run
-extern std::atomic<u64> g_svc_count;  // guest->host calls, for the perf log (debug.ddport.profile)
+extern std::atomic<u64> g_svc_count;  // guest->host calls through thunks, for the perf log (debug.ddport.profile)
 extern bool g_profile;
 void log_svc_top();
 void guest_profile_init(const GuestLib& lib);
@@ -190,5 +195,21 @@ struct VaReader {
     }
 };
 
-#define IMPORT(name) register_import(#name, wrap<static_cast<decltype(&::name)>(&::name)>)
-#define IMPORT_T(name, type) register_import(#name, wrap<static_cast<std::add_pointer_t<type>>(&::name)>)
+// The same call made by recompiled code, which has the registers in hand: no thunk, no lookup.
+// Errno is false for functions that report errors some other way (GL).
+template <auto F, bool Errno>
+u64 direct(u32 r0, u32 r1, u32 r2, u32 r3, u32 sp, u32) {
+    std::array<u32, 16> r{r0, r1, r2, r3};
+    r[13] = sp;
+    Ctx c{r};
+    if constexpr (Errno) errno = 0;
+    wrap<F>(c);
+    if constexpr (Errno)
+        if (int e = errno) mem::wr32(guest_errno_addr(), e);
+    return r[0] | u64(r[1]) << 32;
+}
+template <auto F, bool Errno = true>
+void import_fn(const char* name) { register_import(name, wrap<F>, direct<F, Errno>); }
+
+#define IMPORT(name) import_fn<static_cast<decltype(&::name)>(&::name)>(#name)
+#define IMPORT_T(name, type) import_fn<static_cast<std::add_pointer_t<type>>(&::name)>(#name)

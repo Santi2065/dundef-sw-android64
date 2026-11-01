@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <cstring>
 
+// everything here lives in the loader itself: generated code reaches B and T without the GOT
+#pragma GCC visibility push(hidden)
 namespace rc {
 using u8 = uint8_t;
 using u16 = uint16_t;
@@ -22,7 +24,7 @@ struct Entry {
     Fn fn;         // nullptr: the translator skipped it
 };
 constexpr u32 kPointerOnly = 1;
-constexpr u32 kExtra = 64;  // T has room after the entries for native libgcc helpers
+constexpr u32 kExtra = 512;  // T has room after the entries for libgcc helpers and direct imports
 struct Range {
     u32 addr, len;
 };
@@ -34,15 +36,19 @@ extern Fn T[];  // per entry: the translation, or nullptr where the JIT must run
 extern u32 B;   // library base
 
 u64 call_addr(u32 target, u32 r0, u32 r1, u32 r2, u32 r3, u32 sp, u32 lr);  // any guest address
-// a call through a register with a one-entry cache per call site: (entry index + 1) << 32 | address,
-// in one atomic word so threads never see a mismatched pair
+[[noreturn]] void bkpt(u32 pc);
+// Every Fn lives in the loader, so a call-site cache can hold one as its 32-bit distance from bkpt
+// (never a call target): (fn - bkpt) << 32 | address, in one atomic word so threads never see a
+// mismatched pair, and a hit calls without reading T.
+inline u32 fn_off(Fn f) { return u32(reinterpret_cast<uintptr_t>(f) - reinterpret_cast<uintptr_t>(&bkpt)); }
+inline Fn fn_at(u32 off) { return reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(&bkpt) + s32(off)); }
+// a call through a register, with a one-entry cache per call site
 u64 call_miss(std::atomic<u64>& site, u32 target, u32 r0, u32 r1, u32 r2, u32 r3, u32 sp, u32 lr);
 inline u64 call_cached(std::atomic<u64>& site, u32 t, u32 r0, u32 r1, u32 r2, u32 r3, u32 sp, u32 lr) {
     u64 v = site.load(std::memory_order_relaxed);
-    if (u32(v) == t && v >> 32) return T[(v >> 32) - 1](r0, r1, r2, r3, sp, lr);
+    if (u32(v) == t && v >> 32) return fn_at(u32(v >> 32))(r0, r1, r2, r3, sp, lr);
     return call_miss(site, t, r0, r1, r2, r3, sp, lr);
 }
-[[noreturn]] void bkpt(u32 pc);
 [[noreturn]] void bad_jump(u32 target, u32 fn);  // an unresolved computed jump inside fn
 
 inline u32 LD32(u32 a) { u32 v; memcpy(&v, reinterpret_cast<const void*>(uintptr_t(a)), 4); return v; }
@@ -92,6 +98,7 @@ u32 guest_malloc(u32 n);
 void guest_free(u32 p);
 inline void* P(u32 a) { return reinterpret_cast<void*>(uintptr_t(a)); }
 }  // namespace rc
+#pragma GCC visibility pop
 
 // generated code: `using namespace rc;`, then the macros below
 #define RET (u64(r0) | u64(r1) << 32)

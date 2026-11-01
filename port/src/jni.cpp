@@ -141,7 +141,8 @@ std::vector<jvalue> read_jvalues(const Member& m, u32 arr) {
     return v;
 }
 
-// one line every 5 s: frames presented, and guest->host calls per second with debug.ddport.profile
+// one line every 5 s: frames presented, and with debug.ddport.profile the guest->host calls that
+// went through a thunk (recompiled code calls most imports directly) and the GL calls skipped
 void count_frame() {
     static std::atomic<u32> frames{0};
     static std::atomic<int64_t> last{0};
@@ -153,7 +154,7 @@ void count_frame() {
     if (now - prev >= 5 && last.compare_exchange_strong(prev, now)) {
         u64 svc = g_svc_count.load();
         if (!prev) frames = 0;
-        else if (g_profile) LOGI("perf: %.1f fps, %llu host calls/s, %llu redundant GL calls/s skipped",
+        else if (g_profile) LOGI("perf: %.1f fps, %llu thunk calls/s, %llu redundant GL calls/s skipped",
                                  frames.exchange(0) / double(now - prev),
                                  static_cast<unsigned long long>((svc - last_svc) / (now - prev)),
                                  static_cast<unsigned long long>((g_gl_skipped - last_skipped) / (now - prev)));

@@ -126,14 +126,17 @@ void gl_state_reset() { memset(&st, 0xff, sizeof st); }
 
 void init_gl() {
     gl_state_reset();
-    register_import("glBindBuffer", wrap<bind_buffer>);
-    register_import("glDeleteBuffers", wrap<delete_buffers>);
-    register_import("glVertexAttribPointer", wrap<attrib_pointer>);
-    register_import("glActiveTexture", wrap<active_texture>);
-    register_import("glBindTexture", wrap<bind_texture>);
-    register_import("glDeleteTextures", wrap<delete_textures>);
-    register_import("glEnable", wrap<set_cap<true>>);
-    register_import("glDisable", wrap<set_cap<false>>);
+    // GL reports errors through glGetError: the direct entries leave errno alone
+#undef IMPORT
+#define IMPORT(name) import_fn<static_cast<decltype(&::name)>(&::name), false>(#name)
+    import_fn<bind_buffer, false>("glBindBuffer");
+    import_fn<delete_buffers, false>("glDeleteBuffers");
+    import_fn<attrib_pointer, false>("glVertexAttribPointer");
+    import_fn<active_texture, false>("glActiveTexture");
+    import_fn<bind_texture, false>("glBindTexture");
+    import_fn<delete_textures, false>("glDeleteTextures");
+    import_fn<set_cap<true>, false>("glEnable");
+    import_fn<set_cap<false>, false>("glDisable");
     IMPORT(glAttachShader); IMPORT(glBindAttribLocation);
     IMPORT(glBindFramebuffer); IMPORT(glBindRenderbuffer); IMPORT(glBlendEquationSeparate);
     IMPORT(glBlendFuncSeparate); IMPORT(glBufferData); IMPORT(glCheckFramebufferStatus);

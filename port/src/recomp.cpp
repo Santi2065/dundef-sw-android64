@@ -55,6 +55,21 @@ const Slot* find(u32 a) {
     }
 }
 
+// Call sites that reach many targets (virtual calls, the script VM's natives) keep missing their
+// one-entry caches; this table of recent targets stays in the CPU cache, unlike `slots`.
+std::atomic<u64> recent[4096];  // encoded like a call site's cache
+
+u64 lookup(u32 a) {
+    std::atomic<u64>& r = recent[(a * 0x9E3779B1u) >> 20];
+    u64 v = r.load(std::memory_order_relaxed);
+    if (u32(v) == a && v >> 32) return v;
+    const Slot* s = find(a);
+    if (!s) return 0;
+    v = u64(rc::fn_off(rc::T[s->index])) << 32 | a;
+    r.store(v, std::memory_order_relaxed);
+    return v;
+}
+
 u32 fnv(u32 base, u32 entry) {
     u32 h = 0x811c9dc5;
     for (u32 k = rc::kEntryRanges[entry]; k < rc::kEntryRanges[entry + 1]; k++) {
@@ -95,16 +110,14 @@ const struct {
 }  // namespace
 
 rc::Fn recomp_lookup(u32 a) {
-    const Slot* s = find(a);
-    return s ? rc::T[s->index] : nullptr;
+    u64 v = lookup(a);
+    return v ? rc::fn_at(u32(v >> 32)) : nullptr;
 }
 
 u64 rc::call_miss(std::atomic<u64>& site, u32 t, u32 r0, u32 r1, u32 r2, u32 r3, u32 sp, u32 lr) {
-    u64 v;
-    if (call_import(t, r0, r1, r2, r3, sp, lr, v)) return v;  // GL, libc: most calls through a register
-    if (const Slot* s = find(t)) {
-        site.store(u64(s->index + 1) << 32 | t, std::memory_order_relaxed);
-        return T[s->index](r0, r1, r2, r3, sp, lr);
+    if (u64 v = lookup(t)) {  // a translation, a helper or an import's direct entry
+        site.store(v, std::memory_order_relaxed);
+        return fn_at(u32(v >> 32))(r0, r1, r2, r3, sp, lr);
     }
     return call_addr(t, r0, r1, r2, r3, sp, lr);
 }
@@ -195,13 +208,15 @@ void init_recomp(const GuestLib& lib) {
         }
     }
     u32 extra = 0;
-    for (const auto& h : kNativeHelpers) {
-        u32 a = lib.sym(h.name);
-        if (!a || find(a) || extra >= rc::kExtra) continue;
-        rc::T[rc::kCount + extra] = h.fn;
+    auto add = [&](u32 a, rc::Fn fn) {
+        if (!a || find(a) || extra >= rc::kExtra) return;
+        rc::T[rc::kCount + extra] = fn;
         insert(a, rc::kCount + extra);
         extra++;
-    }
+    };
+    for (const auto& h : kNativeHelpers) add(lib.sym(h.name), h.fn);
+    // imports with a direct entry (IMPORT) are reached like translations, through the per-site cache
+    for (auto [a, fn] : direct_imports()) add(a, fn);
 #define RC_IMPORT_NAME(name) #name,
     const char* imports[] = {RC_IMPORTS(RC_IMPORT_NAME)};
     for (u32 k = 0; k < rc::kImports; k++) rc::IMP[k] = import_thunk(imports[k]);
