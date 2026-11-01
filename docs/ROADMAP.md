@@ -19,7 +19,7 @@ Not planned:
 `build.py --recompile` translates the game's ARM code to C++ on the user's machine and compiles
 it into the loader (see `port/recomp/README.md`). State on 2026-11-01:
 
-- 49,025 of 49,118 functions (99.8%) run as native code. What stays in the JIT: libgcc's C++
+- 49,051 of 49,125 functions (99.85%) run as native code. What stays in the JIT: libgcc's C++
   exception unwinder (the game never throws), UGameViewportClient::Exec (two switch tables share
   one stack slot) and a few dozen functions with instructions the translator does not handle.
 - Function prologues no longer store the caller's registers or the return address (211k store
@@ -42,13 +42,20 @@ it into the loader (see `port/recomp/README.md`). State on 2026-11-01:
 - Emulator: menus, the tavern and The Deeper Well run correctly at 60 fps; the game's two busiest
   threads use about a third of a core instead of 71% with the JIT.
 - OnePlus Pad 3 (arm64): runs well and the device stays cool.
+- Galaxy S23 Ultra (arm64, Android 16), profiled with simpleperf: 120 fps in the tavern and in
+  combat. In the tavern the game uses about 1.1 cores: 75% of it in the loader's library (the
+  translated engine), 16% in the Adreno GL driver. In combat the game thread uses about 0.6 of a
+  core, spread over the script VM (CallFunction, FindFunction, exec*), skeletal animation,
+  collision and matrix math, none above 2.6%. Startup to the title screen went from about 14 s to
+  9 s once clock_gettime (3 million calls a second while loading) and StaticAllocateObject stopped
+  going through thunks and the JIT.
 
 Next:
 
 1. Longer play sessions and full waves of combat on more devices.
-2. A profile on a phone (simpleperf) to find what else is worth translating differently. In the
-   emulator the rest of the time is mostly the emulator's own GL transport, which a phone does
-   not have.
+2. Better code for the engine itself, which is now nearly all of the CPU time: keeping stack
+   variables of GCC's Thumb-1 code (heavy spilling with eight registers) in host registers. This
+   changes most translations, so it needs a way to check them against the JIT while playing.
 
 ## Phase 2: graphics
 

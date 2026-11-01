@@ -276,6 +276,7 @@ adb shell setprop debug.ddport.hudalign 0   # wide-phone HUD: 0 = left (stock), 
 adb shell setprop debug.ddport.selftest 1   # compare the float/division replacements with libgcc at startup
 adb shell setprop debug.ddport.profile 1    # thunk calls/s, skipped GL calls/s and the top imports every 5 s
 adb shell setprop debug.ddport.profile 2    # also count guest instructions per function (slow)
+adb shell simpleperf record --app com.trendy.ddapp --duration 15 -e cpu-clock -o /data/local/tmp/perf.data  # CPU profile, no root needed
 ```
 
 ## Project status
