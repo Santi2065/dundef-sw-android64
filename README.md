@@ -44,6 +44,24 @@ loader patches it only in memory):
 
 It works on Windows, macOS and Linux and needs only Java and Python.
 
+## What's new
+
+**Loader v3 (November 2026)**
+
+- **Static recompilation (experimental).** `build.py --recompile` translates the game's ARM code
+  to native code on your machine, from your own APK. 99.85% of the engine's functions then run
+  natively instead of through the JIT: the game needs about half the CPU, and startup to the
+  title screen drops from about 14 s to 9 s ([how to build it](#3-build)).
+- **Fewer GL calls.** The loader skips GL calls that would not change anything, about one in
+  eight in the tavern. Every build gets this, recompiled or not.
+- **Graphics settings.** Resolution 100/75/50% and a frame-rate cap, from the Back-button
+  prompt ([Graphics settings](#graphics-settings)).
+- **Tested on a Galaxy S23 Ultra:** 120 fps in the tavern and in combat.
+- The APK can be profiled with `simpleperf` without root ([Debugging](#debugging)).
+
+**Loader v2 (October 2026):** Bluetooth and USB controllers, with the game's original Xperia Play
+layout ([Controllers](#controllers)).
+
 ## Features
 
 **Table 1.** What stopped the game from running on modern Android, and what this project does about it.
@@ -103,10 +121,15 @@ a host implementation, which in most cases forwards it directly to the Android s
   arm64 (or x86_64 for the emulator), with one JIT per guest thread. Leaf imports run directly
   inside the JIT's SVC callback. Calls that can re-enter the guest (JNI, `qsort`) leave the JIT
   first and save and restore the context.
+- **Static recompilation (optional).** With `--recompile`, `port/recomp/recomp.py` translates the
+  library's Thumb code to C++ at build time. The translations are compiled into the loader and
+  take over from the JIT function by function; anything left untranslated stays in the JIT
+  ([port/recomp/README.md](port/recomp/README.md)).
 - **High-level emulation** of what the library imports (~280 functions): libc, math, stdio,
   sockets, pthreads (old bionic's 4-byte mutexes and condvars are mapped to real ones), zlib,
   OpenGL ES 2 and EGL. Where 32-bit and 64-bit layouts differ (`struct stat`, `tm`, `timeval`,
-  `addrinfo`, `hostent`, varargs `printf`/`scanf`…) the arguments are translated.
+  `addrinfo`, `hostent`, varargs `printf`/`scanf`…) the arguments are translated. GL calls that
+  would not change the context's state (rebinding what is already bound) are skipped.
 - **JNI both ways.** The guest gets a fake `JavaVM`/`JNIEnv` living in guest memory, with Java
   objects and IDs as 32-bit handles. Java calls the guest's 18 native methods through host
   trampolines registered with ART.
@@ -141,10 +164,11 @@ against a pinned SHA-256.
 |---|---|
 | `build.py` | Cross-platform build: downloads the tools, patches the APK, signs it |
 | `port/src/` | The loader: `memory.cpp` (arena, ELF loader), `cpu.cpp` (JIT, guest threads, pthreads), `libc.cpp` and `gl.cpp` (imports, soft-float), `jni.cpp` (JNI bridge, HUD patch), `gamepad.cpp` (controllers) |
+| `port/recomp/` | The static recompiler (`--recompile`) |
 | `port/java/` | Java source of the controller and graphics-settings patches, compiled to smali in `patches/` |
 | `port/third_party/` | dynarmic (git submodule) and dlmalloc |
 | `patches/` | Whole-file additions: text input fix, tablet aspect fix, controller input, graphics settings, adaptive icon |
-| `docs/media/`, `docs/figures/` | Screenshots, and the script that draws the diagrams above |
+| `docs/` | [Roadmap](docs/ROADMAP.md), screenshots, and the script that draws the diagrams above |
 
 ## Getting started
 
@@ -290,16 +314,19 @@ adb shell simpleperf record --app com.trendy.ddapp --duration 15 -e cpu-clock -o
 | Internet multiplayer (GameSpy) | not possible: GameSpy shut down in 2014 |
 | Uncapped frame rate | up to ~140 fps measured; 144 Hz requested on capable screens |
 | Bluetooth / USB controllers | working in game, with the game's own layout ([Controllers](#controllers)); menus stay touch-only |
+| Static recompilation (`--recompile`) | experimental: menus, the tavern and combat verified on the emulator and two arm64 devices |
 
-Tested on: Android 15 emulator, 64-bit only (x86_64 and arm64 builds), and a OnePlus Pad 3
-(Snapdragon 8 Elite, Adreno 830), where it downloads its data and runs (menus, hero creation).
-Mali and PowerVR GPUs are untested; reports are welcome.
+Tested on: Android 15 emulator, 64-bit only (x86_64 and arm64 builds), a OnePlus Pad 3
+(Snapdragon 8 Elite, Adreno 830) and a Galaxy S23 Ultra (Snapdragon 8 Gen 2, Adreno 740,
+Android 16). Mali and PowerVR GPUs are untested; reports are welcome.
 
 **Known issues**
 
 - In the Options menu the "Chase Camera" label is slightly clipped on the right (cosmetic).
 - The Back button opens the game's own quit prompt (original behavior).
 - Menus (main menu, pause, shop) only respond to touch, as in the original release.
+- Choose Your Hero sometimes ignores touches (seen a few times on a Galaxy S23 Ultra, not yet
+  reproduced on the emulator).
 
 ## Legal
 

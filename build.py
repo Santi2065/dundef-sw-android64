@@ -36,12 +36,12 @@ APKTOOL = ("https://github.com/iBotPeaches/Apktool/releases/download/v2.12.1/apk
 SIGNER = ("https://github.com/patrickfav/uber-apk-signer/releases/download/v1.3.0/uber-apk-signer-1.3.0.jar",
           "e1299fd6fcf4da527dd53735b56127e8ea922a321128123b9c32d619bba1d835")
 # our loader (port/), built from this repository and attached to a GitHub release
-LOADER_TAG = "loader-v2"
+LOADER_TAG = "loader-v3"
 LOADER_URL = os.environ.get(
     "DDPORT_LOADER_URL", f"https://github.com/Santi2065/dundef-sw-android64/releases/download/{LOADER_TAG}")
 LOADER_SHA256 = {
-    "arm64-v8a": "1e5ae9ff3ca6d99d60a91f90a45901fc1dde97a4c8f0845414a9f9f28c6f4918",
-    "x86_64": "082a843fe85d484ab537ee4db02e49248e0fb6c4ef828905e03a06a25c0ac9dc",
+    "arm64-v8a": "27ad97c8b9e1b5b917632dba2f5c0c30af2ae0ee7bb9d2b402caedcc2070951e",
+    "x86_64": "1b3b46bc1cc64c031c17e6fd1b22b126e58411dda63f0d2484896252f79ad13d",
 }
 
 # signing key: a fixed local keystore, so rebuilt APKs install over each other without losing saves
