@@ -531,9 +531,10 @@ class Thumb:
             m = ((i >> 6) & 1) << 3 | rs
             d = ((i >> 7) & 1) << 3 | rd
             if op == 0 and d != 15:
-                st[d] = self.add_values(val(d), val(m)) if 13 not in (d, m) else None
-                if m == 13 and d != 13:  # add rd, sp
-                    st[d] = self.add_values(val(d), ("S", sp)) if sp is not None else None
+                old = val(d)
+                st[d] = self.add_values(old, val(m)) if 13 not in (d, m) else None
+                if m == 13 and d != 13:  # add rd, sp (GCC's form for offsets over 1020)
+                    st[d] = self.add_values(old, ("S", sp)) if sp is not None else None
                 if d == 13:  # add sp, rm: frames over 508 bytes, rm a constant from the pool
                     c = val(m)
                     st[17] = sp + sext(c[1], 32) if sp is not None and c and c[0] == "C" else None

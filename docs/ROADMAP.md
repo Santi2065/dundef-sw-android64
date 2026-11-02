@@ -42,6 +42,10 @@ it into the loader (see `port/recomp/README.md`). State on 2026-11-01:
 - Emulator: menus, the tavern and The Deeper Well run correctly at 60 fps; the game's two busiest
   threads use about a third of a core instead of 71% with the JIT.
 - OnePlus Pad 3 (arm64): runs well and the device stays cool.
+- Tried and dropped: keeping the frames' stack slots in C locals (an escape analysis, checked
+  against memory for 17 minutes of play). clang already forwards the translated code's stack
+  stores to its loads within a function; promoting whole frames only added register pressure
+  (FBox::TransformBy grew from 8,050 to 9,724 arm64 instructions) and no measurable speed.
 - Galaxy S23 Ultra (arm64, Android 16), profiled with simpleperf: 120 fps in the tavern and in
   combat. In the tavern the game uses about 1.1 cores: 75% of it in the loader's library (the
   translated engine), 16% in the Adreno GL driver. In combat the game thread uses about 0.6 of a
@@ -53,9 +57,6 @@ it into the loader (see `port/recomp/README.md`). State on 2026-11-01:
 Next:
 
 1. Longer play sessions and full waves of combat on more devices.
-2. Better code for the engine itself, which is now nearly all of the CPU time: keeping stack
-   variables of GCC's Thumb-1 code (heavy spilling with eight registers) in host registers. This
-   changes most translations, so it needs a way to check them against the JIT while playing.
 
 ## Phase 2: graphics
 
